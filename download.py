@@ -688,6 +688,7 @@ def download_playlist(url: str, output_dir: Path, fmt: str, retries: int = MAX_R
         # (including already downloaded ones) so numbering stays correct
         info_opts.pop("download_archive", None)
         info_opts["extract_flat"] = "in_playlist"  # Faster than full extraction, preserves order
+        info_opts["lazy_playlist"] = False  # Force yt-dlp to fetch ALL pages (YouTube paginates at 100)
 
         with yt_dlp.YoutubeDL(info_opts) as ydl:
             info = ydl.extract_info(url, download=False)
