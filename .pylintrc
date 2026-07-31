@@ -1,0 +1,24 @@
+[MESSAGES CONTROL]
+disable =
+    # Short conventional local names are used in media-format loops.
+    C0104,
+    # Private helpers may omit docstrings; public functions must document their API.
+    C0116,
+    # Long user-facing CLI text and the intentional single-file design remain readable.
+    C0301,
+    C0302,
+    # Format-specific mutagen imports stay local to the code path that needs them.
+    C0415,
+    # The central playlist orchestration intentionally keeps related logic together.
+    R0912,
+    R0913,
+    R0914,
+    R0915,
+    R0917,
+    # Focused tests exercise private helpers and use callback-compatible stubs.
+    W0212,
+    # Dependency availability checks intentionally import modules before later dynamic use.
+    W0611,
+    W0613,
+    # Per-video and cover-art fallbacks must handle third-party runtime failures.
+    W0718

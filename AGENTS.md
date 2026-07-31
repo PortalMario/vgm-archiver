@@ -1,190 +1,75 @@
-# VGM Archiver – Agent Context
+# VGM Archiver - Agent Instructions
+**VGM Archiver**: single-file Python 3.12 CLI that archives playlist audio (Opus by default) with HD cover art. Personal/educational use only.
 
-## Project Overview
+## Scope
+Repository-wide rules for this repo. Apply them before editing code. The whole application is one file: `main.py`. Keep it that way.
 
-**VGM Archiver** is a single-file Python CLI tool that archives audio from online playlists with HD cover art. It is intended for personal and educational use — downloading content you have the right to access.
+## Required AI Workflow
+- Verify download behavior with a small playlist or `--dry-run`; dry-run must not change media, archive, or manifest files.
+- On a failure, report the exact command, error, and impact. Do not hide failures, disable checks, or add workarounds just to pass.
+- Docker verification: `docker build -t vgm-archiver . && docker run --rm -v <dir>:/output vgm-archiver "<url>"`.
 
-The entire application lives in `download.py` (~920 lines). There is no web frontend, no test suite, and no CI pipeline — just the downloader, a Dockerfile, and a README.
+## Tests
+- Always ask the user before running tests, including `python3 test_main.py`. This is a standalone test runner, not a `unittest` suite.
+- Keep all tests in `test_main.py` and use temporary directories for filesystem state.
+- Keep tests deterministic and self-contained; never hardcode or download real playlist URLs.
+- Mock yt-dlp and other external services when testing download-related behavior.
+- Test observable behavior and regressions in core invariants.
 
-## Architecture
+## Conventions
+- **Language**: all code, comments, identifiers, logs, docstrings, commit messages, and documentation are in **English**.
+- **Output**: no emojis; use bracket tags — `[OK]`, `[WARN]`, `[FAIL]`, `[SKIP]`, `[GONE]`, `[STOP]`, `[ZIP]`, `[COVER]`, `[INFO]`, `[WAIT]`.
+- **Structure**: keep application code in `main.py`; `test_main.py` is the only test file. Do not add modules or packages.
+- **Type hints** on every signature (3.12 syntax: `str | None`, `list[dict]`).
+- **Docstrings** on public functions (brief, Google-ish). Prefix private helpers with `_`.
+- **Comments**: explain non-obvious intent or intentional deviations, never trivial mechanics.
+- **KISS**: Prefer simpler solutions that solve the problem. Avoid over-engineering, premature abstraction, and unnecessary complexity.
+- **Linting**: linters must pass, but do not make correct code less readable solely to satisfy a style rule. Prefer readability, and justify every linting exception with a comment.
+- **Filenames**: `{padded_index} - {title}.{ext}`, e.g. `001 - Aerith's Theme.opus`. The manifest owns the video-ID-to-file mapping.
 
-```
-vgm-archiver/
-├── download.py          # The entire application (single file, ~920 lines)
-├── Dockerfile           # python:3.12-slim + ffmpeg + deno
-├── requirements.txt     # yt-dlp, mutagen, py7zr
-├── README.md
-├── LICENSE
-└── .gitignore
-```
+## Manifest
+- `.playlist_manifest.json` is the local identity mapping. Shape: `{"videos": {"dQw4w9WgXcQ": {"local_number": 42, "filename": "042 - Title.opus"}}}`.
+- `playlist_manifest.schema.json` defines the manifest structure. Avoid manifest-format changes unless necessary, and update the schema with any change.
+- The manifest owns stable local numbering. The current upstream YouTube playlist index is informational only.
+- Assign each new video the next number after the highest manifest number. Never reuse or renumber existing local numbers, even when videos are removed, unavailable, or reordered online.
+- `.playlist_manifest.json` is owned exclusively by VGM Archiver. Never manually add, remove, or rewrite its entries.
+- `.downloaded_archive.txt` is owned exclusively by yt-dlp. Never manually add, remove, or rewrite its entries.
 
-### Key Design Decisions
+## Version Control
+- Do not commit, amend, push, or create pull requests unless the user explicitly asks.
+- Keep `.gitignore` appropriate for this project.
 
-- **Single-file architecture**: Everything is in `download.py`. No package structure, no modules. Keep it that way unless there's a strong reason to split.
-- **Opus as default format**: YouTube delivers audio as Opus. Downloading as Opus means only remuxing (container change), zero re-encoding, zero quality loss. This is intentional and the core quality philosophy.
-- **Individual video downloads**: The playlist is analyzed first (`extract_flat`), then each video is downloaded individually in a loop. This allows per-video retries, progress tracking, and correct index padding.
-- **Archive file for incremental downloads**: `.downloaded_archive.txt` in the output folder tracks downloaded video IDs. yt-dlp writes to this file only after a video is fully downloaded AND all postprocessing is complete. Interrupted downloads are NOT marked as done.
-- **HD cover from video frame**: Instead of using YouTube's low-res thumbnail (~480p), a frame is extracted from the middle of the actual video via ffmpeg. This gives 1080p cover art. Falls back to YouTube thumbnail on failure.
-- **7z archive with FILTER_COPY**: Uses py7zr (pure Python) to create 7z archives with no compression (store mode), since audio files are already compressed. No external 7z binary needed.
+## When Uncertain
+- Before making substantial changes to project logic or behavior, ask the user for confirmation.
 
-## Code Structure (download.py)
+## Failure Handling
+- The implementation must let long-running playlist downloads continue after an individual video fails, logging its title, URL, and error.
+- The implementation must produce a final summary of downloaded, skipped, unavailable, and failed videos. List each unavailable or failed video with its title, URL, and error when applicable so users know what requires attention.
 
-The file is organized top-to-bottom in this order:
+## Security
+- **Never** commit secrets, browser cookies, or downloaded media.
+- The tool is only for content the user has the right to access — keep the legal disclaimer in `README.md` intact.
 
-| Section | Lines (approx.) | Purpose |
-|---|---|---|
-| Module docstring + imports | 1–60 | stdlib, yt-dlp, mutagen, py7zr (optional) |
-| Configuration constants | 60–90 | `FORMAT_PRESETS`, `DEFAULT_FORMAT`, `ARCHIVE_FILENAME`, retry settings |
-| `FORMAT_WARNINGS` | 85–105 | Per-format warnings shown before download |
-| `check_ffmpeg()` | ~106 | Verifies ffmpeg is in PATH |
-| `build_yt_dlp_opts()` | ~113–210 | Builds the yt-dlp options dict (format, postprocessors, archive, hooks) |
-| `progress_hook()` / `pp_hook()` | ~212–248 | Progress bar and postprocessor status display |
-| `clean_url()` | ~250–265 | Removes zsh shell-escaping artifacts from URLs |
-| HD Cover pipeline | ~270–500 | `_find_video_stream_url()`, `_extract_video_frame()`, `_replace_cover_art()`, `_apply_video_frame_cover()` |
-| `UNAVAILABLE_TITLES` | ~495 | Placeholder titles for deleted/private videos |
-| `DownloadResult` dataclass | ~500 | Tracks download statistics |
-| `download_single_video()` | ~504–560 | Per-video download with retry loop |
-| `_short_error()` / `_sanitize_filename()` | ~563–580 | Utility functions |
-| `create_zip()` | ~577–635 | 7z archive creation via py7zr |
-| `download_playlist()` | ~637–780 | **Main orchestrator**: URL cleaning → playlist analysis → per-video download loop → summary → zip |
-| `_print_summary()` | ~782–840 | End-of-run summary with stats, failures, unavailable videos |
-| `main()` | ~842–922 | CLI argument parsing via argparse, validation, entry point |
+## Documentation
+- Update `README.md` or `AGENTS.md` only when explicitly asked; do not force documentation updates on unrelated changes.
+- When editing `README.md`, preserve the legal disclaimer and keep CLI usage accurate.
+- `README.md` must contain at minimum: a description, usage instructions, a CLI parameter table, and contribution guidance.
 
-## Key Functions
+## Core Requirements — Never break
+Verified invariants. Preserve every one.
 
-### `download_playlist()` — The main orchestrator
-1. Cleans URL (removes zsh escaping artifacts)
-2. Creates output directory
-3. Analyzes playlist via `extract_flat` (fast, no actual downloads)
-4. Iterates over entries, skipping already-archived and unavailable videos
-5. Calls `download_single_video()` for each
-6. Handles `KeyboardInterrupt` gracefully (keeps already-downloaded files)
-7. Prints summary
-8. Optionally creates 7z archive
-
-### `download_single_video()` — Per-video download with retries
-- Pads the playlist index (e.g. "001") based on total video count via `zfill()`
-- Creates a fresh `YoutubeDL` instance per attempt (clean state)
-- Retry loop with exponential backoff (5s base, 120s max)
-- After successful download, applies HD video frame cover
-- yt-dlp writes to archive file only after full download + postprocessing
-
-### `build_yt_dlp_opts()` — yt-dlp configuration
-- Format: `bestaudio/best` with sort by `abr, asr, acodec`
-- Postprocessors chain: thumbnail WebP→JPG → extract audio → metadata → embed thumbnail
-- `remote_components: ["ejs:github"]` — required for YouTube's n-parameter JS challenge (without this, downloads throttle to ~50KB/s)
-- `download_archive` — path to `.downloaded_archive.txt`
-
-### HD Cover Pipeline (`_apply_video_frame_cover()`)
-1. Finds the audio file by `[video_id]` in filename
-2. Fetches video info via yt-dlp (duration, stream URLs)
-3. `_find_video_stream_url()` picks best video-only stream ≤1080p
-4. `_extract_video_frame()` runs ffmpeg with `-ss` before `-i` (fast seeking, minimal download)
-5. `_replace_cover_art()` replaces cover via mutagen (supports Opus/OGG, MP3, FLAC)
-6. Temp file cleanup in `finally` block
-7. Any failure falls back silently to the YouTube thumbnail
-
-### `create_zip()`
-- Uses `py7zr.FILTER_COPY` (store, no compression)
-- Includes all files except `.7z` and `.tmp_*`
-- Default filename: `{playlist_title}_{timestamp}.7z`
-- py7zr is optional — graceful skip if not installed
-
-## CLI Arguments
-
-| Argument | Default | Description |
-|---|---|---|
-| `url` (positional) | required | YouTube playlist or video URL |
-| `-f` / `--format` | `opus` | Output format: opus, best, mp3, flac, wav |
-| `-o` / `--output` | `./downloads` | Output directory |
-| `--retries` | `10` | Max retry attempts per video |
-| `--cookies-from-browser` | None | Browser to read cookies from (for age-restricted videos) |
-| `--no-video-cover` | False | Use YouTube thumbnail instead of HD video frame |
-| `--no-zip` | False | Disable automatic 7z archive creation |
-| `--zip-name` | None | Custom archive filename (without extension) |
-
-## Runtime Dependencies
-
-| Dependency | Purpose | Required? |
-|---|---|---|
-| **yt-dlp** | YouTube download engine | Yes |
-| **mutagen** | Audio metadata / thumbnail embedding | Yes |
-| **ffmpeg** | Audio extraction, thumbnail conversion, HD frame extraction | Yes (system binary) |
-| **deno** | JavaScript runtime for yt-dlp's YouTube n-parameter challenge solver | Yes (system binary) |
-| **py7zr** | Pure Python 7z archive creation | Optional (for zip feature) |
-
-## Docker
-
-The Dockerfile uses `python:3.12-slim` and installs ffmpeg + deno. The entrypoint is `python3 /app/download.py --output /output`. Usage:
-
-```bash
-docker build -t vgm-downloader .
-docker run --rm -v ~/Music/VGM:/output vgm-downloader "https://youtube.com/playlist?list=PLxxx"
-```
-
-## Output File Naming
-
-Pattern: `{padded_index} - {title} [{video_id}].{ext}`
-
-Example: `001 - Final Fantasy VII - Aerith's Theme [dQw4w9WgXcQ].opus`
-
-- Index is zero-padded based on total video count (`zfill`)
-- Video ID in brackets allows reliable file identification
-- `windowsfilenames: True` ensures cross-platform compatibility
-
-## Important Behaviors
-
-1. **Incremental downloads**: `.downloaded_archive.txt` contains one line per video (`youtube {video_id}`). yt-dlp only writes an entry after the video is **completely** downloaded and all postprocessing is done. Interrupting mid-download does NOT mark the video as complete.
-
-2. **Ctrl+C handling**: `KeyboardInterrupt` is caught in `download_playlist()`. Already-downloaded files and the archive file are preserved. The next run resumes where it left off.
-
-3. **7z archive is default**: Created automatically after download unless `--no-zip` is passed. If a rerun downloads nothing new and a `.7z` already exists, the archive step is skipped.
-
-4. **Unavailable video detection**: Videos with titles matching `UNAVAILABLE_TITLES` (e.g. "[Deleted video]", "[Private video]") are logged as `[GONE]` and listed in the summary.
-
-5. **URL cleaning**: Zsh can mangle URLs when pasted unquoted (`?` → `\?`, `&` → `\&`). `clean_url()` strips these backslashes and also removes the `&si=` tracking parameter.
-
-## Code Style Conventions
-
-- **Language**: All code, comments, log messages, and docstrings are in **English**
-- **No emojis** in output — uses bracket tags like `[OK]`, `[WARN]`, `[FAIL]`, `[SKIP]`, `[GONE]`, `[STOP]`, `[ZIP]`, `[COVER]`, `[INFO]`, `[WAIT]`
-- **KISS principle** — no over-engineering, no unnecessary abstractions
-- **Single file** — do not split into modules unless the file grows significantly beyond current size
-- **Type hints** on function signatures (Python 3.12 syntax: `str | None`, `list[dict]`)
-- **No classes** except `DownloadResult` dataclass — functions are preferred
-- **Docstrings** on all public functions (Google-ish style, brief)
-- **Private functions** prefixed with `_` (e.g. `_find_video_stream_url`, `_sanitize_filename`)
-
-## Core Requirements (DO NOT break these)
-
-These features were carefully designed and verified. Any future changes must preserve them.
-
-### 1. Zero Quality Loss (Opus Remux)
-YouTube delivers audio as Opus (~160kbps). When downloading as Opus (the default), yt-dlp only **remuxes** — the audio data is copied 1:1, only the container changes. This means **0 re-encodings = 0 quality loss**. This is the #1 design goal. Never add unnecessary transcoding steps. Only when the user explicitly picks a different format (mp3, flac, wav) does a single conversion happen.
-
-### 2. Interrupt Safety (Archive Integrity)
-The `.downloaded_archive.txt` file must **never** contain a video ID for a half-finished download. yt-dlp writes the `youtube {video_id}` line only **after** the full download + all postprocessing (audio extraction, thumbnail embedding, metadata) is complete. If the user presses Ctrl+C mid-download, that video is **not** marked as done and will be re-downloaded on the next run. This is handled by yt-dlp internally — do not add manual writes to the archive file before download completion.
-
-### 3. HD Cover Art (1080p from Video Frame)
-Default behavior: extract a frame from the **middle** of the video via ffmpeg (single frame, minimal bandwidth) and embed it as cover art via mutagen. This gives ~1080p covers instead of YouTube's blurry ~480p thumbnails. The pipeline: `yt-dlp info → find video-only stream ≤1080p → ffmpeg -ss {midpoint} -i {stream} -vframes 1 → mutagen replace cover`. Any failure in this chain falls back silently to the YouTube thumbnail — never crash or abort.
-
-### 4. Incremental Downloads (Resume Support)
-On re-runs, only new videos are downloaded. The archive file (`.downloaded_archive.txt`) tracks what's done. The playlist is always analyzed in full (even already-downloaded videos) so that **index numbering stays consistent** across runs. A pre-loaded `archived_ids` set provides fast skip detection in the loop, while yt-dlp's own `download_archive` option handles the authoritative check.
-
-### 5. Index Padding Scales Dynamically
-Filenames are padded with `zfill(len(str(total)))`. For 50 videos: `01`–`50`. For 741 videos: `001`–`741`. For 10,000+: `00001`–`10000`. This works correctly for any playlist size — no hardcoded width.
-
-### 6. 7z Archive (Store, No Compression)
-After download, a `.7z` archive is created by default (disable with `--no-zip`). Uses py7zr with `FILTER_COPY` — **store mode, no compression** — because Opus/MP3/FLAC files are already compressed. Compressing them again wastes CPU for ~0% size reduction. The `.downloaded_archive.txt` is included in the 7z. On re-runs: if nothing new was downloaded and a `.7z` already exists, the archive step is skipped.
-
-### 7. Unavailable Video Detection
-Deleted and private videos appear in playlists with placeholder titles like "[Deleted video]" or "[Private video]". These are detected via `UNAVAILABLE_TITLES`, tagged as `[GONE]` in the output, and listed separately in the summary. They do not cause errors or retries.
-
-### 8. Robust Retry Logic
-Each video gets up to 10 attempts (configurable via `--retries`). Exponential backoff: 5s → 10s → 20s → ... capped at 120s. Each attempt uses a **fresh `YoutubeDL` instance** (clean state). Failed videos are logged but don't abort the playlist — the summary lists all failures with URLs for manual retry.
-
-### 9. Shell-Safe URL Handling
-Zsh mangles unquoted URLs (`?` → `\?`, `&` → `\&`). `clean_url()` strips these backslashes automatically, and also removes the `&si=` tracking parameter YouTube adds to shared links. Users don't need to worry about quoting.
-
-### 10. Pure Python (No External Binaries for Archiving)
-The 7z archive uses py7zr (pure Python), not an external `7z`/`p7zip` binary. This simplifies the Docker image and avoids system dependency issues. ffmpeg and deno are the only required system binaries.
+1. **Opus-first output and minimal conversion**: the default output is always Opus. When an Opus source stream is available, remux it (audio copied 1:1, zero quality loss). When no Opus source stream is available, select the best available audio stream and transcode it directly to Opus exactly once, with no intermediate conversions. Explicit `mp3`/`flac`/`wav` output also triggers exactly one direct conversion.
+2. **Interrupt safety and archive integrity**: always ensure the integrity of `.downloaded_archive.txt`. Never write to it manually. yt-dlp appends `youtube <video_id>` only after full download + all postprocessing. Ctrl+C must leave a half-done video unmarked so it re-downloads next run.
+3. **HD cover art**: default extracts a mid-video frame via ffmpeg and embeds it with mutagen (~1080p vs YouTube's ~480p). Any failure in the chain falls back silently to the YouTube thumbnail — never crash or abort.
+4. **Incremental downloads**: every output folder belongs to exactly one playlist. Always analyze the full playlist; the manifest owns the stable `video_id` to local-number mapping and only unknown IDs are downloaded.
+5. **Stable local numbering**: never derive a new filename number from the current upstream playlist index. Existing numbers never change; new IDs receive the next monotonically increasing local number. Pad using the manifest's current width.
+6. **7z archive (store mode)**: py7zr with `FILTER_COPY` (no compression — audio is already compressed). Include `.downloaded_archive.txt`. Default on; `--no-zip` disables. If nothing new was downloaded and a `.7z` exists, skip archiving.
+7. **Unavailable detection**: titles in `UNAVAILABLE_TITLES` (e.g. `[Deleted video]`, `[Private video]`) are tagged `[GONE]` and listed in the summary — no errors, no retries.
+8. **Retry logic**: up to `--retries` attempts (default 10), exponential backoff 5s→120s, a fresh `YoutubeDL` per attempt. Failures are logged with URLs and never abort the run.
+9. **Shell-safe URLs**: `clean_url()` strips zsh escapes (`\?`, `\&`) and the `&si=` tracking parameter.
+10. **Pure-Python archiving**: use py7zr, never an external `7z`/`p7zip` binary.
+11. **Manifest integrity**: always ensure the integrity of `.playlist_manifest.json`. Never guess mappings or overwrite media.
+12. **Backward compatibility**: project changes must preserve existing downloads, `.downloaded_archive.txt` files, manifests, archive contents, and filename mappings. If a format change is unavoidable, provide an explicit, validated, non-destructive migration path; never silently invalidate, overwrite, or reinterpret existing collection data.
+13. **Completion integrity**: add a video to the manifest only after its final media file exists and yt-dlp has written its archive entry. Never pre-mark, reserve, or treat an incomplete download as complete. If interrupted, the next run must either safely resume it or report a conflict; it must never silently skip it as downloaded.
+14. **Atomic outputs**: write manifests, cover-art updates, and 7z archives to temporary files inside `.tmp_runtime` in the output folder. Replace or move each final file immediately after its own successful write; never defer it until all playlist downloads finish. An interruption may leave temporary files, but it must never damage or replace an existing final file.
+15. **Output locality and cleanup**: keep all project-controlled temporary files, caches, and dependency runtime files inside `.tmp_runtime` in the output folder. Remove `.tmp_runtime` when `main.py` exits normally. If an interruption leaves it behind, clear and recreate it at the next normal invocation. Never delete/tamper final media, archives, manifests, or yt-dlp archive entries. Dry-run must not clean or create media, archive, or manifest files.

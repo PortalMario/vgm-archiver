@@ -1,0 +1,47 @@
+name: Continuous Integration
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install lint dependencies
+        run: python -m pip install -r requirements.txt flake8==7.3.0 pylint==3.3.8
+
+      - name: Run linters
+        run: flake8 main.py test_main.py && pylint main.py test_main.py
+
+  test:
+    name: Run tests and runtime smoke test
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Build verification image
+        run: docker build --target verify -t vgm-archiver:verify .
+
+      - name: Run tests in Docker
+        run: docker run --rm --network=none vgm-archiver:verify
+
+      - name: Build runtime image
+        run: docker build --target runtime -t vgm-archiver .
+
+      - name: Smoke test runtime help
+        run: docker run --rm --network=none vgm-archiver --help

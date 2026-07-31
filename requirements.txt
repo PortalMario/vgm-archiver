@@ -1,6 +1,7 @@
-# Nightly channel: contains the YouTube playlist pagination fix (PR #16948,
+# This nightly contains the YouTube playlist pagination fix (PR #16948,
 # closes #16692 / #16943). The stable channel only returns the first 100
 # entries of large playlists until the next stable release ships the fix.
-yt-dlp[default] @ https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp.tar.gz
-mutagen>=1.47.0
-py7zr>=1.0.0
+yt-dlp[default] @ https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/download/2026.07.23.234303/yt-dlp.tar.gz
+jsonschema==4.26.0
+mutagen==1.48.1
+py7zr==1.1.3

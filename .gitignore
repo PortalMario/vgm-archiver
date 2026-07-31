@@ -14,6 +14,19 @@ env/
 
 # Downloads (output folder)
 downloads/
+media/
+.tmp_runtime/
+.downloaded_archive.txt
+.playlist_manifest.json
+*.7z
+
+# Cookies
+cookies/
+cookies*.txt
+*.cookie
+*.cookies
+Cookies
+Cookies-journal
 
 # OS
 .DS_Store
