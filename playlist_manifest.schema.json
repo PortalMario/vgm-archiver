@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/PortalMario/vgm-archiver/playlist_manifest.schema.json",
+  "title": "VGM Archiver Playlist Manifest",
+  "description": "Local identity mapping for one archived playlist. Runtime validation additionally checks unique local numbers and the presence of mapped media files.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "playlist_id",
+    "number_width",
+    "videos"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "playlist_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "number_width": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "videos": {
+      "type": "object",
+      "propertyNames": {
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "local_number",
+          "filename"
+        ],
+        "properties": {
+          "local_number": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "filename": {
+            "type": "string",
+            "pattern": "^\\d+ - [^/\\\\]+\\.[^.]+$"
+          },
+          "original_playlist_index": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "last_seen_playlist_index": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "downloaded_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": false
+}

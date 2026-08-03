@@ -1,0 +1,38 @@
+# Version control
+.git/
+
+# Python caches and environments
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+
+# Downloaded media and collection state
+downloads/
+media/
+output/
+*.opus
+*.mp3
+*.flac
+*.wav
+*.m4a
+*.webm
+*.mp4
+*.mkv
+*.7z
+.tmp_runtime/
+**/.tmp_runtime/
+.downloaded_archive.txt
+.playlist_manifest.json
+
+# Browser-exported cookies
+cookies/
+cookies*.txt
+*.cookie
+*.cookies
+Cookies
+Cookies-journal
