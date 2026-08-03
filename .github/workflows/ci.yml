@@ -1,4 +1,5 @@
 name: Continuous Integration
+run-name: "CI: ${{ github.event.pull_request.title }}"
 
 on:
   pull_request:
