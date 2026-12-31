@@ -664,13 +664,15 @@ def test_dry_run_does_not_create_collection_state(output_dir: Path) -> None:
     download.yt_dlp.YoutubeDL = fake_youtube_dl
     download.download_single_video = should_not_download
     try:
-        assert download.download_playlist(
-            "https://example.invalid/playlist",
-            output_dir,
-            "opus",
-            create_archive=False,
-            dry_run=True,
-        ) == 0
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            assert download.download_playlist(
+                "https://example.invalid/playlist",
+                output_dir,
+                "opus",
+                create_archive=False,
+                dry_run=True,
+            ) == 0
     finally:
         download.yt_dlp.YoutubeDL = original_youtube_dl
         download.download_single_video = original_download_single_video
@@ -682,6 +684,9 @@ def test_dry_run_does_not_create_collection_state(output_dir: Path) -> None:
     assert analysis_options[0]["writethumbnail"] is False
     assert analysis_options[0]["write_all_thumbnails"] is False
     assert analysis_options[0]["postprocessors"] == []
+    summary = stdout.getvalue().split("DRY-RUN SUMMARY", 1)[1]
+    assert "Would download: 1" in summary
+    assert "Downloaded:     0" in summary
 
 
 def test_manifest_schema_rejects_unknown_root_fields(output_dir: Path) -> None:
@@ -709,7 +714,7 @@ def test_archive_entry_requires_a_manifest_record(output_dir: Path) -> None:
     )
 
 
-def test_failed_download_does_not_reserve_a_local_number(output_dir: Path) -> None:
+def test_exhausted_retries_are_summarized_without_reserving_a_local_number(output_dir: Path) -> None:
     playlist = {
         "id": "playlist-id",
         "title": "Playlist",
@@ -719,44 +724,65 @@ def test_failed_download_does_not_reserve_a_local_number(output_dir: Path) -> No
         ],
     }
     failed_ids = {"failed-id"}
+    attempts: list[str] = []
+    waits: list[int] = []
     archive_path = output_dir / download.ARCHIVE_FILENAME
+    error_prefix = "A repeated transport error prevented the download. " * 4
 
     @contextlib.contextmanager
     def fake_youtube_dl(options: dict):
-        yield SimpleNamespace(extract_info=lambda url, download: playlist)
+        if "download_archive" not in options:
+            yield SimpleNamespace(extract_info=lambda url, download: playlist)
+            return
 
-    def fake_download_single_video(
-        url: str,
-        opts: dict,
-        index: int,
-        index_width: int,
-        max_retries: int,
-        output_dir: Path | None = None,
-        video_id: str = "",
-        use_video_cover: bool = True,
-    ) -> tuple[bool, str, Path | None]:
-        del url, opts, max_retries, use_video_cover
-        if video_id in failed_ids:
-            return False, "simulated download failure", None
-        assert output_dir is not None
-        output_path = output_dir / f"{str(index).zfill(index_width)} - {video_id}.opus"
-        output_path.write_bytes(b"audio")
-        with archive_path.open("a", encoding="utf-8") as archive:
-            archive.write(f"youtube {video_id}\n")
-        return True, "", output_path
+        def fake_download(urls: list[str]) -> int:
+            video_id = urls[0].rsplit("=", 1)[-1]
+            attempts.append(video_id)
+            logger = options["logger"]
+            logger.debug("[download] Raw yt-dlp status")
+            options["progress_hooks"][0]({"status": "downloading", "downloaded_bytes": 1, "total_bytes": 2})
+            if video_id in failed_ids:
+                logger.warning("Repeated extractor warning")
+                logger.error(f"ERROR: {error_prefix}\nDetails for attempt {len(attempts)}.")
+                return 1
+
+            output_path = Path(options["outtmpl"] % {"title": video_id, "ext": "opus"})
+            output_path.write_bytes(b"audio")
+            with archive_path.open("a", encoding="utf-8") as archive:
+                archive.write(f"youtube {video_id}\n")
+            return 0
+
+        yield SimpleNamespace(download=fake_download)
 
     original_youtube_dl = download.yt_dlp.YoutubeDL
-    original_download_single_video = download.download_single_video
+    original_sleep = download.time.sleep
     download.yt_dlp.YoutubeDL = fake_youtube_dl
-    download.download_single_video = fake_download_single_video
+    download.time.sleep = waits.append
     try:
-        assert download.download_playlist(
-            "https://example.invalid/playlist",
-            output_dir,
-            "opus",
-            create_archive=False,
-            use_video_cover=False,
-        ) == 1
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            assert download.download_playlist(
+                "https://example.invalid/playlist",
+                output_dir,
+                "opus",
+                retries=3,
+                create_archive=False,
+                use_video_cover=False,
+            ) == 1
+        assert attempts == ["failed-id", "failed-id", "failed-id", "complete-id"]
+        assert waits == [5, 10]
+        log = stdout.getvalue()
+        assert log.count("Repeated extractor warning") == 1
+        assert "Raw yt-dlp status" not in log
+        assert "\r" not in log
+        assert "[OK] [2/2] Saved: 1 - complete-id.opus" in log
+        assert log.count("[WAIT]") == 2
+        summary = log.split("[INFO] SUMMARY", 1)[1]
+        assert "Downloaded:     1" in summary
+        assert "Failed:         1" in summary
+        assert "FAILED VIDEOS:" in summary
+        assert "Fails (https://www.youtube.com/watch?v=failed-id)" in summary
+        assert f"Error: {error_prefix}Details for attempt 3." in summary
         first_manifest = download._load_manifest(output_dir / download.MANIFEST_FILENAME, "playlist-id")
         assert first_manifest["videos"]["complete-id"]["local_number"] == 1
         assert "failed-id" not in first_manifest["videos"]
@@ -773,7 +799,7 @@ def test_failed_download_does_not_reserve_a_local_number(output_dir: Path) -> No
         assert final_manifest["videos"]["failed-id"]["local_number"] == 2
     finally:
         download.yt_dlp.YoutubeDL = original_youtube_dl
-        download.download_single_video = original_download_single_video
+        download.time.sleep = original_sleep
         download._remove_runtime_temp_dir(output_dir)
 
 
@@ -891,13 +917,17 @@ def test_interrupt_keeps_completed_entries_and_leaves_later_video_unmarked(outpu
     download.yt_dlp.YoutubeDL = fake_youtube_dl
     download.download_single_video = fake_download_single_video
     try:
-        assert download.download_playlist(
-            "https://example.invalid/playlist",
-            output_dir,
-            "opus",
-            create_archive=False,
-            use_video_cover=False,
-        ) == 130
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            assert download.download_playlist(
+                "https://example.invalid/playlist",
+                output_dir,
+                "opus",
+                create_archive=False,
+                use_video_cover=False,
+            ) == 130
+        assert "[STOP] Run interrupted" in stdout.getvalue()
+        assert "Not processed:  1" in stdout.getvalue()
         manifest = download._load_manifest(output_dir / download.MANIFEST_FILENAME, "playlist-id")
         assert set(manifest["videos"]) == {"complete-id"}
         assert download._read_archived_ids(archive_path) == {"complete-id"}
@@ -1164,7 +1194,9 @@ def test_unavailable_error_is_reported_without_persisting_state(output_dir: Path
     assert set(manifest["videos"]) == {"complete"}
     assert download._read_archived_ids(archive_path) == {"complete"}
     assert "[GONE] [1/2] unavailable" in stdout.getvalue()
-    assert "UNAVAILABLE VIDEOS" in stdout.getvalue()
+    summary = stdout.getvalue().split("UNAVAILABLE VIDEOS", 1)[1]
+    assert "unavailable (https://www.youtube.com/watch?v=unavailable)" in summary
+    assert "Reason: Video unavailable. This video is no longer available." in summary
 
 
 def main() -> None:

@@ -122,22 +122,70 @@ FILENAME_PATTERN = re.compile(r"^(?P<number>\d+) - .+(?: \[[^\[\]]+\])?\.[^.]+$"
 MANIFEST_SCHEMA_PATH = Path(__file__).with_name("playlist_manifest.schema.json")
 
 
-class _UpdateCheckLogger:
-    """Suppress yt-dlp output while probing for an available update."""
+class _QuietYtDlpLogger:
+    """Keep yt-dlp output out of optional update and cover lookups."""
 
     def debug(self, _message: str) -> None:
-        """Discard debug output from the update probe."""
+        """Discard yt-dlp's routine and debug messages."""
 
-    def warning(self, _message: str) -> None:
-        """Discard warning output from the update probe."""
+    def warning(self, message: str) -> None:
+        """Discard warnings from an optional lookup."""
 
-    def error(self, _message: str) -> None:
-        """Discard error output from the update probe."""
+    def error(self, message: str) -> None:
+        """Discard errors from an optional lookup."""
+
+
+class _DownloadLogger(_QuietYtDlpLogger):
+    """Show yt-dlp warnings once and leave download errors to the retry loop."""
+
+    def __init__(self) -> None:
+        self.last_error = ""
+        self._warnings: set[str] = set()
+        self._progress_width = 0
+
+    def warning(self, message: str) -> None:
+        """Print each distinct warning once per run."""
+        message = " ".join(message.split())
+        if message and message not in self._warnings:
+            self._warnings.add(message)
+            self.clear_progress()
+            print(f"  [WARN] {message}", flush=True)
+
+    def error(self, message: str) -> None:
+        """Keep error details for yt-dlp calls that return a failure status."""
+        self.last_error = message
+
+    def clear_progress(self) -> None:
+        """Clear the status line so the next log message starts on a clean line."""
+        if self._progress_width:
+            print(f"\r{' ' * self._progress_width}\r", end="", flush=True)
+            self._progress_width = 0
+
+    def progress(self, status: dict) -> None:
+        """Update a single status line on an interactive terminal."""
+        if status["status"] == "finished":
+            self.clear_progress()
+        if status["status"] != "downloading" or not sys.stdout.isatty():
+            return
+
+        downloaded = status.get("downloaded_bytes") or 0
+        total = status.get("total_bytes") or status.get("total_bytes_estimate")
+        amount = f"{min(100, downloaded / total * 100):5.1f}%" if total else f"{downloaded / 1024**2:.1f} MiB"
+        speed = status.get("speed")
+        eta = status.get("eta")
+        message = f"  [INFO] Transferring: {amount}"
+        if speed:
+            message += f"  {speed / 1024**2:.1f} MiB/s"
+        if eta is not None:
+            message += f"  ETA {eta}s"
+        message = message[:shutil.get_terminal_size().columns - 1]
+        print(f"\r{message:<{self._progress_width}}", end="", flush=True)
+        self._progress_width = len(message)
 
 
 def _available_yt_dlp_update() -> str | None:
     """Return the available yt-dlp version, if one is newer than the installed version."""
-    with yt_dlp.YoutubeDL({"logger": _UpdateCheckLogger(), "socket_timeout": 10}) as ydl:
+    with yt_dlp.YoutubeDL({"logger": _QuietYtDlpLogger(), "socket_timeout": 10}) as ydl:
         update_info = Updater(ydl).query_update()
     if update_info is None:
         return None
@@ -402,6 +450,7 @@ def build_yt_dlp_opts(
         # Prefer a native Opus stream. The fallback is converted directly once.
         source_format = "bestaudio[acodec=opus]/bestaudio/best"
 
+    logger = _DownloadLogger()
     opts = {
         # Prefer audio-only streams; Opus defaults to the best available stream if absent.
         "format": source_format,
@@ -435,13 +484,11 @@ def build_yt_dlp_opts(
         "no_overwrites": True,
         "continuedl": True,
 
-        # Progress
-        "progress_hooks": [progress_hook],
-        "postprocessor_hooks": [pp_hook],
-
-        # Output
-        "quiet": False,
-        "no_warnings": False,
+        # Use one progress line and route messages through the archiver.
+        "progress_hooks": [logger.progress],
+        "noprogress": True,
+        "logger": logger,
+        "color": "no_color",
         # yt-dlp warns when its installed version is more than 90 days old.
         "warn_when_outdated": True,
 
@@ -457,45 +504,6 @@ def build_yt_dlp_opts(
     }
 
     return opts
-
-
-def progress_hook(d: dict) -> None:
-    """Display download progress."""
-    if d["status"] == "downloading":
-        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-        downloaded = d.get("downloaded_bytes", 0)
-        speed = d.get("speed")
-        eta = d.get("eta")
-
-        if total > 0:
-            pct = downloaded / total * 100
-            bar_len = 30
-            filled = int(bar_len * downloaded / total)
-            bar = "█" * filled + "░" * (bar_len - filled)
-
-            speed_str = f"{speed / 1024 / 1024:.1f} MB/s" if speed else "? MB/s"
-            eta_str = f"{eta}s" if eta else "?"
-
-            print(f"\r  [{bar}] {pct:5.1f}%  {speed_str}  ETA {eta_str}  ", end="", flush=True)
-
-    elif d["status"] == "finished":
-        print("\r  [OK] Download complete - processing...                    ")
-
-
-def pp_hook(d: dict) -> None:
-    """Hook for postprocessor status.
-
-    Called after EVERY postprocessor. We only show the message after the
-    last step (EmbedThumbnail) to avoid printing "Done" 4 times.
-    """
-    if d["status"] == "finished":
-        pp_name = d.get("postprocessor", "")
-        # Only print after the last postprocessor (EmbedThumbnail)
-        if pp_name == "EmbedThumbnail":
-            filepath = d.get("info_dict", {}).get("filepath", "")
-            if filepath:
-                name = Path(filepath).name
-                print(f"  [OK] Done: {name}")
 
 
 def clean_url(url: str) -> str:
@@ -685,10 +693,9 @@ def _apply_video_frame_cover(video_url: str, output_dir: Path, local_number: int
 
     # Fetch video info (duration + stream URLs)
     try:
-        print("  [COVER] Fetching video info for HD cover...")
         info_opts = {
             "quiet": True,
-            "no_warnings": True,
+            "logger": _QuietYtDlpLogger(),
             "remote_components": ["ejs:github"],
         }
         with yt_dlp.YoutubeDL(info_opts) as ydl:
@@ -712,8 +719,6 @@ def _apply_video_frame_cover(video_url: str, output_dir: Path, local_number: int
     temporary_audio_path: Path | None = None
 
     try:
-        print(f"  [COVER] Extracting frame at {midpoint}s (middle of video)...")
-
         if _extract_video_frame(video_stream_url, midpoint, frame_path, http_headers):
             size_kb = frame_path.stat().st_size // 1024
             fd, temporary_audio_name = tempfile.mkstemp(
@@ -761,7 +766,8 @@ class DownloadResult:
     total: int = 0
     downloaded: int = 0
     skipped: int = 0
-    unavailable: list[tuple[str, str]] = field(default_factory=list)  # (title, url)
+    planned: int = 0
+    unavailable: list[tuple[str, str, str]] = field(default_factory=list)  # (title, url, reason if known)
     failed: list[tuple[str, str, str]] = field(default_factory=list)  # (title, url, error)
     playlist_title: str = "download"
 
@@ -790,18 +796,23 @@ def download_single_video(
     video_opts = dict(opts)
     video_opts["outtmpl"] = opts["outtmpl"].replace("%(playlist_index)s", padded_index)
 
+    logger = video_opts.get("logger")
+    if not isinstance(logger, _DownloadLogger):
+        logger = None
     for attempt in range(1, max_retries + 1):
         try:
-            if attempt > 1:
-                wait = min(RETRY_WAIT_BASE * (2 ** (attempt - 2)), MAX_RETRY_WAIT)
-                print(f"  [WAIT] Retry {attempt}/{max_retries} in {wait}s...")
-                time.sleep(wait)
-
             # Fresh YoutubeDL instance per attempt (clean state)
-            with yt_dlp.YoutubeDL(video_opts) as ydl:
-                return_code = ydl.download([url])
+            if logger is not None:
+                logger.last_error = ""
+            try:
+                with yt_dlp.YoutubeDL(video_opts) as ydl:
+                    return_code = ydl.download([url])
+            finally:
+                if logger is not None:
+                    logger.clear_progress()
             if return_code:
-                raise RuntimeError(f"yt-dlp exited with status {return_code}")
+                detail = logger.last_error if logger is not None else ""
+                raise RuntimeError(detail or f"yt-dlp exited with status {return_code}")
 
             output_path = _find_media_file_by_number(output_dir, index) if output_dir and video_id else None
             if output_dir and video_id and output_path is None:
@@ -815,24 +826,30 @@ def download_single_video(
             return True, "", output_path
 
         except Exception as error:
-            last_error = str(error)
+            last_error = _error_text(str(error)) or type(error).__name__
             if _is_unavailable_error(last_error):
                 return False, last_error, None
             if attempt < max_retries:
-                print(f"  [WARN] Attempt {attempt}/{max_retries} failed: {_short_error(last_error)}")
-                continue
+                wait = min(RETRY_WAIT_BASE * (2 ** (attempt - 1)), MAX_RETRY_WAIT)
+                print(
+                    f"  [WAIT] Attempt {attempt}/{max_retries} failed for {url}: "
+                    f"{_short_error(last_error)} (retry in {wait}s)",
+                    flush=True,
+                )
+                time.sleep(wait)
 
     # All attempts exhausted
     return False, last_error, None
 
 
+def _error_text(error: str) -> str:
+    """Keep all error details on one line without yt-dlp's redundant prefix."""
+    return " ".join(error.split()).removeprefix("ERROR:").strip()
+
+
 def _short_error(error: str) -> str:
-    """Truncate an error message to a single line."""
-    # First line only, max 120 characters
-    first_line = error.split("\n")[0].strip()
-    if len(first_line) > 120:
-        return first_line[:117] + "..."
-    return first_line
+    """Limit inline error previews; the summary prints the full detail."""
+    return error[:157] + "..." if len(error) > 160 else error
 
 
 def _sanitize_filename(name: str) -> str:
@@ -892,7 +909,7 @@ def create_zip(output_dir: Path, zip_name: str | None = None, playlist_title: st
         timestamp = datetime.now().strftime("%Y-%m-%d_%H%M")
         safe_name = f"{_sanitize_filename(playlist_title)}_{timestamp}"
 
-    print(f"  [ZIP] {len(files)} files...")
+    print(f"[ZIP] Creating 7z archive ({len(files)} files)", flush=True)
 
     temporary_archive_path: Path | None = None
     try:
@@ -927,7 +944,7 @@ def create_zip(output_dir: Path, zip_name: str | None = None, playlist_title: st
                 return None
 
         size_mb = zip_path.stat().st_size / (1024 * 1024)
-        print(f"  [ZIP] Done: {zip_path.name} ({size_mb:.1f} MB)")
+        print(f"[ZIP] Created: {zip_path.name} ({size_mb:.1f} MB)")
         return zip_path
     except Exception as error:
         print(f"  [FAIL] 7z archive error: {error}")
@@ -937,13 +954,15 @@ def create_zip(output_dir: Path, zip_name: str | None = None, playlist_title: st
             temporary_archive_path.unlink(missing_ok=True)
 
 
-def _entry_url(entry: dict, video_id: str) -> str:
-    """Return a canonical video URL for a playlist entry."""
+def _entry_url(entry: dict, video_id: str) -> str | None:
+    """Return a video URL if the entry has enough information."""
     for field_name in ("webpage_url", "url"):
         value = entry.get(field_name)
         if isinstance(value, str) and value.startswith(("https://", "http://")):
             return value
-    return f"https://www.youtube.com/watch?v={video_id}"
+    if video_id:
+        return f"https://www.youtube.com/watch?v={video_id}"
+    return None
 
 
 def download_playlist(
@@ -958,50 +977,30 @@ def download_playlist(
     dry_run: bool = False,
 ) -> int:
     """Download a playlist with stable local numbering and return a process status."""
-    original_url = url
     url = clean_url(url)
-    if url != original_url:
-        print(f"  [INFO] URL cleaned: {url}")
-
-    output_dir.mkdir(parents=True, exist_ok=True)
     archive_path = output_dir / ARCHIVE_FILENAME
-    if not dry_run:
-        removed_temporary_files = _cleanup_interrupted_files(output_dir)
-        _configure_runtime_temp_dir(output_dir)
-        if removed_temporary_files:
-            print(f"  [INFO] Removed {removed_temporary_files} interrupted temporary file(s)")
-    else:
-        _configure_runtime_temp_dir(output_dir, create_runtime_dir=False)
-
-    print("=" * 60)
-    print("YouTube Playlist Downloader")
-    print("=" * 60)
-    print(f"  Output:      {output_dir}")
-    print(f"  Format:      {FORMAT_PRESETS[fmt]['desc']}")
-    print(f"  Archive:     {archive_path}")
-    print(f"  URL:         {url}")
-    print(f"  Max retries: {retries} per video")
-    print(f"  Cover:       {'HD frame from video' if use_video_cover else 'YouTube thumbnail'}")
-    if dry_run:
-        print("  [INFO] Dry run - no files, archive, or manifest will be changed")
-    print()
-
     manifest_path = output_dir / MANIFEST_FILENAME
-    opts = build_yt_dlp_opts(output_dir, archive_path, fmt)
-    if cookies_from_browser:
-        opts["cookiesfrombrowser"] = (cookies_from_browser,)
-        print(f"  [INFO] Using cookies from {cookies_from_browser}")
-        print()
-
     result = DownloadResult()
     run_error = ""
-    exit_code = 0
 
     try:
+        print(f"[INFO] Analyzing playlist: {url}", flush=True)
+        print(f"  Output: {output_dir}")
+        print(f"  Format: {FORMAT_PRESETS[fmt]['desc']} | Attempts per video: {retries}")
+        if dry_run:
+            print("  [INFO] Dry run - previewing downloads without changing collection files")
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if not dry_run and _cleanup_interrupted_files(output_dir):
+            print("  [INFO] Cleared temporary files from an earlier run")
+        _configure_runtime_temp_dir(output_dir, create_runtime_dir=not dry_run)
+
+        opts = build_yt_dlp_opts(output_dir, archive_path, fmt)
+        if cookies_from_browser:
+            opts["cookiesfrombrowser"] = (cookies_from_browser,)
+            print(f"  [INFO] Using cookies from {cookies_from_browser}")
+
         archived_ids = _read_archived_ids(archive_path)
-        if archive_path.exists():
-            print(f"  [INFO] {len(archived_ids)} videos in yt-dlp archive")
-        print("  [INFO] Analyzing playlist...")
         info_opts = dict(opts)
         info_opts.pop("download_archive", None)
         info_opts["noplaylist"] = False
@@ -1015,7 +1014,8 @@ def download_playlist(
             info = ydl.extract_info(url, download=False)
 
         if info is None:
-            raise ValueError(f"Could not load playlist: {url}")
+            detail = _error_text(opts["logger"].last_error)
+            raise ValueError(detail or f"Could not load playlist: {url}")
 
         playlist_title = str(info.get("title") or "Unknown Playlist")
         entries = list(info.get("entries", [])) or [info]
@@ -1024,10 +1024,8 @@ def download_playlist(
         playlist_id = str(info.get("id") or "")
         if not playlist_id:
             raise ValueError("Playlist has no stable ID; refusing to use this output directory")
-        print(f"  Playlist: {playlist_title}")
-        print(f"  Total videos: {result.total}")
         print()
-        print("-" * 60)
+        print(f"[INFO] Playlist: {playlist_title} ({result.total} entries)")
 
         if not manifest_path.exists():
             if archive_path.exists() or _media_files(output_dir) or any(output_dir.glob("*.7z")):
@@ -1042,7 +1040,6 @@ def download_playlist(
             }
             if not dry_run:
                 _write_manifest(manifest_path, manifest)
-                print(f"  [INFO] Created manifest: {manifest_path.name}")
         else:
             manifest = _load_manifest(manifest_path, playlist_id)
 
@@ -1050,30 +1047,32 @@ def download_playlist(
         dry_run_next_number = _next_local_number(manifest)
         seen_ids: set[str] = set()
         for i, entry in enumerate(entries, 1):
+            position = f"[{i}/{result.total}]"
             if entry is None:
-                result.unavailable.append(("[Deleted video]", url))
-                print(f"  [GONE] [{i}/{result.total}] [Deleted video]")
+                result.unavailable.append(("[Deleted video]", url, ""))
+                print(f"[GONE] {position} [Deleted video]")
                 continue
 
             video_id = str(entry.get("id") or "")
             video_title = str(entry.get("title") or video_id or "Unknown video")
-            video_url = _entry_url(entry, video_id)
+            video_url = _entry_url(entry, video_id) or url
             if video_title.casefold().strip() in UNAVAILABLE_TITLES:
-                result.unavailable.append((video_title, video_url))
-                print(f"  [GONE] [{i}/{result.total}] {video_title}")
+                result.unavailable.append((video_title, video_url, ""))
+                print(f"[GONE] {position} {video_title}")
                 continue
             if not video_id:
-                result.failed.append((video_title, video_url, "Playlist entry has no video ID"))
-                print(f"  [FAIL] [{i}/{result.total}] {video_title} - no video ID")
+                error = "Playlist entry has no video ID"
+                result.failed.append((video_title, video_url, error))
+                print(f"[FAIL] {position} {video_title} ({video_url}): {error}")
                 continue
             if video_id in seen_ids:
                 result.skipped += 1
-                print(f"  [WARN] [{i}/{result.total}] {video_title} - duplicate playlist entry")
+                print(f"[SKIP] {position} {video_title} - duplicate playlist entry")
                 continue
             seen_ids.add(video_id)
             if video_id in manifest["videos"]:
                 result.skipped += 1
-                print(f"  [SKIP] [{i}/{result.total}] {video_title} - already in local collection")
+                print(f"[SKIP] {position} {video_title} - already in local collection")
                 continue
             if video_id in archived_ids:
                 raise ValueError(f"yt-dlp archive video is missing from manifest: {video_id}")
@@ -1082,13 +1081,14 @@ def download_playlist(
             number_width = max(manifest["number_width"], len(str(local_number)))
             if dry_run:
                 print(
-                    f"  [INFO] [{i}/{result.total}] would download as local "
-                    f"#{str(local_number).zfill(number_width)}: {video_title}"
+                    f"[INFO] {position} Would download: {video_title} "
+                    f"(local #{str(local_number).zfill(number_width)})"
                 )
                 dry_run_next_number += 1
+                result.planned += 1
                 continue
 
-            print(f"\n  [{i}/{result.total}] {video_title}")
+            print(f"[INFO] {position} Downloading: {video_title}", flush=True)
             success, error, output_path = download_single_video(
                 url=video_url,
                 opts=opts,
@@ -1101,102 +1101,86 @@ def download_playlist(
             )
             if not success:
                 if _is_unavailable_error(error):
-                    result.unavailable.append((video_title, video_url))
-                    print(f"  [GONE] [{i}/{result.total}] {video_title}")
+                    result.unavailable.append((video_title, video_url, error))
+                    print(f"[GONE] {position} {video_title} - {_short_error(error)}")
                     continue
                 result.failed.append((video_title, video_url, error))
-                print(f"  [FAIL] FAILED after {retries} attempts: {video_title}")
+                print(
+                    f"[FAIL] {position} {video_title} ({video_url}) after {retries} attempts: "
+                    f"{_short_error(error)}"
+                )
                 continue
 
-            if video_id not in _read_archived_ids(archive_path) or output_path is None:
-                message = "Download completed without archive entry or output file"
-                result.failed.append((video_title, video_url, message))
-                raise ValueError(f"{message}: {video_title}")
-            manifest["number_width"] = number_width
-            manifest["videos"][video_id] = {
-                "local_number": local_number,
-                "filename": output_path.name,
-                "original_playlist_index": i,
-                "last_seen_playlist_index": i,
-                "title": video_title,
-                "status": "present",
-                "downloaded_at": datetime.now().astimezone().isoformat(),
-            }
-            _write_manifest(manifest_path, manifest)
+            try:
+                if video_id not in _read_archived_ids(archive_path) or output_path is None:
+                    raise ValueError("Download completed without archive entry or output file")
+                manifest["number_width"] = number_width
+                manifest["videos"][video_id] = {
+                    "local_number": local_number,
+                    "filename": output_path.name,
+                    "original_playlist_index": i,
+                    "last_seen_playlist_index": i,
+                    "title": video_title,
+                    "status": "present",
+                    "downloaded_at": datetime.now().astimezone().isoformat(),
+                }
+                _write_manifest(manifest_path, manifest)
+            except (OSError, ValueError) as error:
+                result.failed.append((video_title, video_url, _error_text(str(error)) or type(error).__name__))
+                raise
             archived_ids.add(video_id)
             result.downloaded += 1
+            print(f"[OK] {position} Saved: {output_path.name}")
+
+        if create_archive and not dry_run:
+            existing_zips = sorted(path for path in output_dir.glob("*.7z") if not path.name.startswith(".tmp_"))
+            if result.downloaded > 0 or (not existing_zips and archive_path.is_file()):
+                if create_zip(output_dir, zip_name=zip_name, playlist_title=result.playlist_title) is None:
+                    run_error = "7z archive creation failed"
+            elif existing_zips:
+                print(f"[ZIP] Skipped: {existing_zips[0].name} already exists and there are no new downloads")
+            else:
+                print("[ZIP] Skipped: no completed downloads")
 
     except KeyboardInterrupt:
-        print("\n\n[STOP] Cancelled. Already downloaded files are kept.")
-        print("    Next run will resume where it left off.")
-        _print_summary(result)
+        print("\n[STOP] Run interrupted. Completed downloads are kept.")
+        _print_summary(result, dry_run=dry_run)
         return 130
-    except ValueError as error:
-        run_error = str(error)
-        exit_code = 1
-        print(f"\n  [FAIL] Collection validation failed: {run_error}")
     except Exception as error:
-        run_error = _short_error(str(error)) or type(error).__name__
-        exit_code = 1
-        print(f"\n  [FAIL] Playlist processing failed for {url}: {run_error}")
+        run_error = _error_text(str(error)) or type(error).__name__
 
-    if not run_error and create_archive:
-        existing_zips = [path for path in output_dir.glob("*.7z") if not path.name.startswith(".tmp_")]
-        if result.downloaded > 0 or (not existing_zips and archive_path.is_file()):
-            print()
-            if create_zip(output_dir, zip_name=zip_name, playlist_title=result.playlist_title) is None:
-                run_error = "7z archive creation failed"
-                exit_code = 1
-        elif existing_zips:
-            print(f"\n  [ZIP] Archive already exists: {existing_zips[0].name} (no new downloads)")
-        else:
-            print("\n  [ZIP] Skipped: no completed downloads created an yt-dlp archive entry")
-
-    _print_summary(result)
     if run_error:
         print(f"[FAIL] Run incomplete: {run_error}")
-    return 1 if result.failed or exit_code else 0
+    _print_summary(result, dry_run=dry_run)
+    return 1 if result.failed or run_error else 0
 
 
-def _print_summary(result: DownloadResult) -> None:
-    """Print the summary at the end."""
-    print()
-    print("=" * 60)
-    print("SUMMARY")
-    print("=" * 60)
-    print(f"  Total:       {result.total}")
-    print(f"  Downloaded:  {result.downloaded}")
-    print(f"  Skipped:     {result.skipped} (already downloaded)")
-    print(f"  Unavailable: {len(result.unavailable)} (deleted/private on YouTube)")
-    print(f"  Failed:      {len(result.failed)}")
+def _print_summary(result: DownloadResult, *, dry_run: bool) -> None:
+    """Print the outcome counts and the details of entries needing attention."""
+    print(f"\n[INFO] {'DRY-RUN SUMMARY' if dry_run else 'SUMMARY'}")
+    print(f"  Total:          {result.total}")
+    print(f"  Downloaded:     {result.downloaded}")
+    if dry_run:
+        print(f"  Would download: {result.planned}")
+    print(f"  Skipped:        {result.skipped}")
+    print(f"  Unavailable:    {len(result.unavailable)}")
+    print(f"  Failed:         {len(result.failed)}")
+    processed = result.downloaded + result.planned + result.skipped + len(result.unavailable) + len(result.failed)
+    if processed < result.total:
+        print(f"  Not processed:  {result.total - processed}")
 
     if result.unavailable:
-        print()
-        print("-" * 60)
-        print("UNAVAILABLE VIDEOS (deleted/private on YouTube):")
-        print("-" * 60)
-        for i, (title, video_url) in enumerate(result.unavailable, 1):
-            print(f"  {i}. {title}  ({video_url})")
+        print("\nUNAVAILABLE VIDEOS:")
+        for title, video_url, reason in result.unavailable:
+            print(f"  - {title} ({video_url})")
+            if reason:
+                print(f"    Reason: {reason}")
 
     if result.failed:
-        print()
-        print("-" * 60)
-        print("FAILED VIDEOS:")
-        print("-" * 60)
-        for i, (title, video_url, error) in enumerate(result.failed, 1):
-            print(f"\n  {i}. {title}")
-            print(f"     URL:   {video_url}")
-            print(f"     Error: {_short_error(error)}")
-        print()
-        print("-" * 60)
-        print("  Tip: Run the script again - already downloaded files will be skipped.")
-        print("       Or use --retries 20 for even more aggressive retries.")
-
-    if not result.failed and not result.unavailable:
-        print()
-        print("All done!")
-
-    print("=" * 60)
+        print("\nFAILED VIDEOS:")
+        for title, video_url, error in result.failed:
+            print(f"  - {title} ({video_url})")
+            print(f"    Error: {error}")
 
 
 def main() -> None:
