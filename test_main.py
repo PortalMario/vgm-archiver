@@ -1,1211 +1,702 @@
-"""Focused tests for stable local playlist numbering."""
+"""Offline regression tests for the standalone archiver."""
 
-import contextlib
 import builtins
+import contextlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import ANY, patch
 
-import main as download
+from yt_dlp.postprocessor.ffmpeg import FFmpegExtractAudioPP
+
+import main as archiver
+
+PLAYLIST_URL = "https://example.invalid/playlist"
+PLAYLIST_ID = "fixture-playlist"
 
 
-def _manifest(records: dict[str, dict] | None = None) -> dict:
+def _entry(video_id: str, title: str | None = None) -> dict:
+    return {"id": video_id, "title": title or video_id, "url": f"https://example.invalid/watch/{video_id}"}
+
+
+def _manifest(videos: dict[str, dict] | None = None) -> dict:
     return {
-        "schema_version": download.MANIFEST_SCHEMA_VERSION,
-        "playlist_id": "playlist-id",
+        "schema_version": 1,
+        "playlist_id": PLAYLIST_ID,
         "number_width": 2,
-        "videos": records or {},
+        "videos": videos or {},
     }
 
 
-def _record(output_dir: Path, number: int) -> dict:
-    filename = f"{number:02} - Track.opus"
-    (output_dir / filename).write_bytes(b"audio")
-    return {"local_number": number, "filename": filename}
+def _write_manifest(folder: Path, videos: dict[str, dict] | None = None) -> None:
+    archiver._write_manifest(folder / archiver.MANIFEST_FILENAME, _manifest(videos))
 
 
-def _assert_raises(error_pattern: str, callback: object) -> None:
+def _manifest_on_disk(folder: Path) -> dict:
+    return json.loads((folder / archiver.MANIFEST_FILENAME).read_bytes())
+
+
+def _audio(folder: Path, filename: str) -> Path:
+    path = folder / filename
+    path.write_bytes(b"fixture audio")
+    return path
+
+
+def _write_existing(folder: Path, videos: dict[str, tuple[int, str]]) -> None:
+    _write_manifest(folder, {
+        video_id: {"local_number": number, "filename": _audio(folder, filename).name}
+        for video_id, (number, filename) in videos.items()
+    })
+    (folder / archiver.ARCHIVE_FILENAME).write_text(
+        "".join(f"youtube {video_id}\n" for video_id in videos), encoding="utf-8",
+    )
+
+
+def _snapshot(folder: Path) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+
+
+def _fail_with(message: str, action: Callable[[], object]) -> None:
     try:
-        callback()
+        action()
     except ValueError as error:
-        assert error_pattern in str(error), error
-        return
-    raise AssertionError(f"Expected ValueError containing {error_pattern!r}")
+        assert message in str(error), error
+    else:
+        raise AssertionError(f"Expected ValueError: {message!r}")
 
 
-def _run_cli(
-    arguments: list[str],
-    version_checks: list[bool] | None = None,
-) -> tuple[dict[str, object], list[Path]]:
-    """Run the CLI with mocked downloads and return its forwarded arguments."""
-    calls: list[dict[str, object]] = []
-    cleaned_output_dirs: list[Path] = []
+def _finish_download(
+    options: dict, video_id: str, *, write_archive: bool = True,
+) -> int:
+    media_path = Path(options["paths"]["home"]) / (options["outtmpl"] % {"title": video_id, "ext": "opus"})
+    media_path.write_bytes(b"fixture download")
+    if write_archive:
+        with Path(options["download_archive"]).open("ab") as archive:
+            archive.write(f"youtube {video_id}\n".encode())
+    return 0
 
-    def fake_download_playlist(
-        url: str,
-        output_dir: Path,
-        fmt: str,
-        retries: int = download.MAX_RETRIES,
-        cookies_from_browser: str | None = None,
-        use_video_cover: bool = True,
-        zip_name: str | None = None,
-        create_archive: bool = False,
-        dry_run: bool = False,
-    ) -> int:
-        calls.append({
-            "url": url,
-            "output_dir": output_dir,
-            "fmt": fmt,
-            "retries": retries,
-            "cookies_from_browser": cookies_from_browser,
-            "use_video_cover": use_video_cover,
-            "zip_name": zip_name,
-            "create_archive": create_archive,
-            "dry_run": dry_run,
-        })
+
+class _PlaylistRun:
+    """Provide one fake yt-dlp session per call and record observable activity."""
+
+    def __init__(
+        self, entries: list[dict | None] | None, *, playlist_id: str = PLAYLIST_ID,
+        download: Callable[[dict, str], int] = _finish_download, cover_info: dict | None = None,
+    ) -> None:
+        self.entries = entries
+        self.playlist_id = playlist_id
+        self.download = download
+        self.cover_info = cover_info
+        self.attempts: list[str] = []
+        self.waits: list[int] = []
+        self.analysis_options: list[dict] = []
+
+    def fake_youtube_dl(self, options: dict) -> contextlib.AbstractContextManager:
+        if "download_archive" not in options:
+            self.analysis_options.append(options)
+            return contextlib.nullcontext(SimpleNamespace(extract_info=self.extract))
+
+        def fake_download(urls: list[str]) -> int:
+            video_id = urls[0].rsplit("/", 1)[-1]
+            self.attempts.append(video_id)
+            return self.download(options, video_id)
+
+        return contextlib.nullcontext(SimpleNamespace(download=fake_download))
+
+    def extract(self, url: str, download: bool) -> dict:
+        assert not download
+        if url != PLAYLIST_URL:
+            assert self.cover_info is not None
+            return self.cover_info
+        if self.entries is None:
+            return _entry(self.playlist_id)
+        return {"id": self.playlist_id, "title": "Fixture playlist", "entries": self.entries}
+
+    def run(
+        self, folder: Path, *, answers: list[str | type[KeyboardInterrupt]] | None = None,
+        interactive: bool = False, retries: int = 3, dry_run: bool = False, create_archive: bool = False,
+        use_video_cover: bool = False,
+    ) -> tuple[int, str]:
+        responses = answers or []
+        stdout = io.StringIO()
+        with (
+            patch.object(archiver.yt_dlp, "YoutubeDL", side_effect=self.fake_youtube_dl),
+            patch.object(archiver.time, "sleep", side_effect=self.waits.append),
+            patch.object(sys, "stdin", SimpleNamespace(isatty=lambda: interactive)),
+            patch.object(builtins, "input", side_effect=responses) as prompt,
+            contextlib.redirect_stdout(stdout),
+        ):
+            status = archiver.download_playlist(
+                PLAYLIST_URL, folder, "opus", retries=retries, use_video_cover=use_video_cover,
+                dry_run=dry_run, create_archive=create_archive,
+            )
+        assert prompt.call_count == len(responses)
+        return status, stdout.getvalue()
+
+
+def test_cli_arguments_and_defaults(folder: Path) -> None:
+    with (
+        patch.object(archiver, "check_ffmpeg", return_value=True),
+        patch.object(archiver, "_confirm_yt_dlp_update", return_value=True) as update,
+        patch.object(archiver, "download_playlist", return_value=0) as run,
+        patch.object(sys, "argv", ["main.py", PLAYLIST_URL]),
+    ):
+        archiver.main()
+    update.assert_called_once_with()
+    options = run.call_args.kwargs
+    assert options == {
+        "url": PLAYLIST_URL, "output_dir": Path("downloads").resolve(), "fmt": "opus",
+        "retries": archiver.MAX_RETRIES, "cookies_from_browser": None, "use_video_cover": True,
+        "zip_name": None, "create_archive": True, "dry_run": False,
+    }
+
+    args = [
+        "main.py", "-f", "mp3", "-o", str(folder), "--retries", "2",
+        "--cookies-from-browser", "firefox", "--no-video-cover", "--no-zip",
+        "--zip-name", "fixture", "--dry-run", "--skip-version-check", PLAYLIST_URL,
+    ]
+    with (
+        patch.object(archiver, "check_ffmpeg", return_value=True),
+        patch.object(archiver, "_confirm_yt_dlp_update") as update,
+        patch.object(archiver, "download_playlist", return_value=0) as run,
+        patch.object(sys, "argv", args),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        archiver.main()
+    update.assert_not_called()
+    assert run.call_args.kwargs == {
+        "url": PLAYLIST_URL, "output_dir": folder.resolve(), "fmt": "mp3", "retries": 2,
+        "cookies_from_browser": "firefox", "use_video_cover": False, "zip_name": "fixture",
+        "create_archive": False, "dry_run": True,
+    }
+
+
+def test_cli_rejects_bad_arguments(_folder: Path) -> None:
+    for args in (
+        [], ["--format", "invalid", PLAYLIST_URL], ["--retries", "0", PLAYLIST_URL],
+        ["--cookies-from-browser", "invalid", PLAYLIST_URL],
+    ):
+        with (
+            patch.object(sys, "argv", ["main.py", *args]),
+            patch.object(archiver, "check_ffmpeg", return_value=True),
+            patch.object(archiver, "download_playlist") as run,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            try:
+                archiver.main()
+            except SystemExit as error:
+                assert error.code == 2
+            else:
+                raise AssertionError(f"CLI accepted invalid arguments: {args}")
+        run.assert_not_called()
+    assert archiver.clean_url(r"https://example.invalid/playlist\?list\=fixture\&si\=tracking") == (
+        "https://example.invalid/playlist?list=fixture"
+    )
+
+
+def test_update_confirmation(_folder: Path) -> None:
+    for interactive, response, allowed in ((True, "yes", True), (True, "no", False), (False, "", True)):
+        with (
+            patch.object(archiver, "_available_yt_dlp_update", return_value="2099.01.01"),
+            patch.object(sys, "stdin", SimpleNamespace(isatty=lambda tty=interactive: tty)),
+            patch.object(builtins, "input", return_value=response) as prompt,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            assert archiver._confirm_yt_dlp_update() is allowed
+            assert prompt.called is interactive
+
+
+def test_format_presets_and_managed_paths(folder: Path) -> None:
+    for fmt, quality in (("opus", None), ("best", None), ("mp3", "320"), ("flac", "0"), ("wav", "0")):
+        archive = folder / archiver.ARCHIVE_FILENAME
+        options = archiver.build_yt_dlp_opts(folder, archive, fmt)
+        assert options["format"] == ("bestaudio[acodec=opus]/bestaudio/best" if fmt == "opus" else "bestaudio/best")
+        assert options["fragment_retries"] == options["retries"] == 0
+        assert options["download_archive"] == str(archive)
+        assert options["paths"] == {"home": str(folder), "temp": str(folder / archiver.RUNTIME_TEMP_DIRECTORY)}
+        assert "%(playlist_index)s - %(title)s" in options["outtmpl"]
+        assert "%(id)s" not in options["outtmpl"]
+        assert not Path(options["outtmpl"]).is_absolute()
+        expected = ["FFmpegExtractAudio", "FFmpegMetadata"]
+        if fmt != "wav":
+            expected = ["FFmpegThumbnailsConvertor", *expected, "EmbedThumbnail"]
+        assert [processor["key"] for processor in options["postprocessors"]] == expected
+        assert options["writethumbnail"] is (fmt != "wav")
+        extract, = (pp for pp in options["postprocessors"] if pp["key"] == "FFmpegExtractAudio")
+        assert extract["preferredcodec"] == fmt
+        assert extract.get("preferredquality") == quality
+
+
+def test_native_opus_postprocessor_preserves_audio_packets(folder: Path) -> None:
+    source = folder / "source.webm"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=seed=42:r=48000",
+        "-t", "0.25", "-c:a", "libopus", "-b:a", "48k", str(source),
+    ], check=True)
+
+    def packet_hashes(path: Path) -> list[str]:
+        data = subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_packets",
+            "-show_data_hash", "sha256", "-show_entries", "packet=data_hash", "-of", "json", str(path),
+        ], text=True)
+        return [packet["data_hash"] for packet in json.loads(data)["packets"]]
+
+    original_packets = packet_hashes(source)
+    assert original_packets
+    options = archiver.build_yt_dlp_opts(folder, folder / archiver.ARCHIVE_FILENAME, "opus")
+    extract, = (pp for pp in options["postprocessors"] if pp["key"] == "FFmpegExtractAudio")
+    with archiver.yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+        processor = FFmpegExtractAudioPP(ydl, preferredcodec=extract["preferredcodec"])
+        _, info = processor.run({"filepath": str(source), "ext": "webm", "acodec": "opus", "vcodec": "none"})
+    assert info["ext"] == "opus"
+    assert packet_hashes(Path(info["filepath"])) == original_packets
+
+
+def test_incremental_reorder_keeps_legacy_paths_and_numbers(folder: Path) -> None:
+    _write_existing(folder, {"legacy": (2, "02 - Track [legacy].opus"), "old": (5, "05 - Track.opus")})
+    before = _manifest_on_disk(folder)
+    test = _PlaylistRun([_entry("old"), _entry("old"), _entry("new"), _entry("legacy")])
+    status, log = test.run(folder)
+    assert status == 0
+    assert test.attempts == ["new"]
+    assert "duplicate playlist entry" in log
+    records = _manifest_on_disk(folder)["videos"]
+    for video_id in ("legacy", "old"):
+        assert records[video_id] == before["videos"][video_id]
+        assert (folder / records[video_id]["filename"]).read_bytes() == b"fixture audio"
+    assert records["new"]["local_number"] == 6
+    assert records["new"]["filename"] == "06 - new.opus"
+
+
+def test_empty_playlist_is_distinct_from_single_video(folder: Path) -> None:
+    empty = _PlaylistRun([])
+    output = folder / "empty"
+    status, log = empty.run(output, dry_run=True)
+    assert status == 0
+    assert "  Total:          0" in log and "  Would download: 0" in log
+    assert not list(output.iterdir()) and not empty.attempts
+
+    status, log = empty.run(output)
+    assert status == 0 and "  Total:          0" in log
+    assert not empty.attempts and _manifest_on_disk(output)["videos"] == {}
+    assert not (output / archiver.ARCHIVE_FILENAME).exists()
+
+    single = _PlaylistRun(None, playlist_id="single-video")
+    output = folder / "single"
+    status, log = single.run(output)
+    assert status == 0 and "  Downloaded:     1" in log
+    assert single.attempts == ["single-video"]
+    assert _manifest_on_disk(output)["videos"]["single-video"]["filename"] == "1 - single-video.opus"
+
+
+def test_dry_run_plan_and_existing_state(folder: Path) -> None:
+    test = _PlaylistRun([_entry("new")])
+    status, log = test.run(folder, dry_run=True)
+    assert status == 0
+    assert "Would download: 1" in log
+    assert not list(folder.iterdir())
+    assert len(test.analysis_options) == 1
+    analysis_options = test.analysis_options[0]
+    assert not analysis_options["writethumbnail"]
+    assert not analysis_options["write_all_thumbnails"]
+    assert analysis_options["postprocessors"] == []
+
+    _write_existing(folder, {"old": (3, "03 - old.opus")})
+    (folder / "original.7z").write_bytes(b"snapshot")
+    runtime = folder / archiver.RUNTIME_TEMP_DIRECTORY
+    cached_file = runtime / "keep-during-dry-run"
+    cached_file.write_bytes(b"temporary")
+    before = _snapshot(folder)
+    test = _PlaylistRun([_entry("new"), _entry("old")])
+    status, log = test.run(folder, dry_run=True)
+    assert status == 0
+    assert "local #04" in log
+    assert not test.attempts
+    assert _snapshot(folder) == before
+    assert cached_file.read_bytes() == b"temporary"
+
+
+def test_retry_limit_full_error_and_later_video(folder: Path) -> None:
+    error_prefix = "A repeated transport error prevented the download. " * 4
+    failures: list[str] = []
+
+    def fake_download(options: dict, video_id: str) -> int:
+        if video_id != "broken":
+            return _finish_download(options, video_id)
+        failures.append(video_id)
+        options["logger"].debug("[download] Raw yt-dlp status")
+        options["logger"].warning("Repeated extractor warning")
+        options["progress_hooks"][0]({"status": "downloading", "downloaded_bytes": 1, "total_bytes": 2})
+        options["logger"].error(f"ERROR: {error_prefix}\nDetails for attempt {len(failures)}.")
+        return 1
+
+    test = _PlaylistRun([_entry("broken", "Broken track"), _entry("ok")], download=fake_download)
+    status, log = test.run(folder)
+    assert status == 1
+    assert test.attempts == ["broken"] * 3 + ["ok"]
+    assert test.waits == [5, 10]
+    assert log.count("[WAIT]") == 2
+    assert log.count("Repeated extractor warning") == 1
+    assert "\r" not in log and "Raw yt-dlp status" not in log
+    summary = log.split("[INFO] SUMMARY", 1)[1]
+    assert "Downloaded:     1" in summary and "Failed:         1" in summary
+    assert "Broken track (https://example.invalid/watch/broken)" in summary
+    assert f"Error: {error_prefix}Details for attempt 3." in summary
+    assert _manifest_on_disk(folder)["videos"]["ok"]["local_number"] == 1
+    assert "broken" not in _manifest_on_disk(folder)["videos"]
+    status, _ = _PlaylistRun([_entry("broken"), _entry("ok")]).run(folder)
+    assert status == 0
+    assert _manifest_on_disk(folder)["videos"]["broken"]["local_number"] == 2
+
+
+def test_retries_stop_for_unavailable_videos(folder: Path) -> None:
+    def fake_download(options: dict, video_id: str) -> int:
+        if video_id == "gone":
+            raise RuntimeError("Video unavailable. This video is no longer available.")
+        return _finish_download(options, video_id)
+
+    test = _PlaylistRun([
+        None, _entry("deleted", "[Deleted video]"), _entry("private", "[Private video]"),
+        _entry("unavailable", "[Unavailable video]"), _entry("gone"), _entry("ok"),
+    ], download=fake_download)
+    status, log = test.run(folder)
+    assert status == 0
+    assert test.attempts == ["gone", "ok"]
+    assert not test.waits
+    assert log.count("[GONE]") == 5
+    summary = log.split("UNAVAILABLE VIDEOS:", 1)[1]
+    assert "gone (https://example.invalid/watch/gone)" in summary
+    assert "Reason: Video unavailable. This video is no longer available." in summary
+    assert archiver._read_archived_ids(folder / archiver.ARCHIVE_FILENAME) == {"ok"}
+
+
+def test_completion_requires_a_file_and_an_archive_entry(folder: Path) -> None:
+    def no_file(_options: dict, _video_id: str) -> int:
         return 0
 
-    def fake_check_ffmpeg() -> bool:
-        return True
+    def no_archive(options: dict, video_id: str) -> int:
+        return _finish_download(options, video_id, write_archive=False)
 
-    def fake_confirm_yt_dlp_update() -> bool:
-        if version_checks is not None:
-            version_checks.append(True)
-        return True
-
-    def fake_remove_runtime_temp_dir(output_dir: Path) -> int:
-        cleaned_output_dirs.append(output_dir)
-        return 0
-
-    original_argv = sys.argv
-    original_check_ffmpeg = download.check_ffmpeg
-    original_confirm_yt_dlp_update = download._confirm_yt_dlp_update
-    original_download_playlist = download.download_playlist
-    original_remove_runtime_temp_dir = download._remove_runtime_temp_dir
-    download.check_ffmpeg = fake_check_ffmpeg
-    download._confirm_yt_dlp_update = fake_confirm_yt_dlp_update
-    download.download_playlist = fake_download_playlist
-    download._remove_runtime_temp_dir = fake_remove_runtime_temp_dir
-    sys.argv = ["main.py", *arguments]
-    try:
-        download.main()
-    finally:
-        sys.argv = original_argv
-        download.check_ffmpeg = original_check_ffmpeg
-        download._confirm_yt_dlp_update = original_confirm_yt_dlp_update
-        download.download_playlist = original_download_playlist
-        download._remove_runtime_temp_dir = original_remove_runtime_temp_dir
-
-    assert len(calls) == 1
-    return calls[0], cleaned_output_dirs
+    for index, (fake_download, message) in enumerate((
+        (no_file, "without creating an audio file"),
+        (no_archive, "without archive entry or output file"),
+    )):
+        out = folder / str(index)
+        status, log = _PlaylistRun([_entry("video")], download=fake_download).run(out, retries=1)
+        assert status == 1
+        assert message in log
+        assert _manifest_on_disk(out)["videos"] == {}
+        assert not (out / archiver.ARCHIVE_FILENAME).exists()
 
 
-def _assert_cli_error(arguments: list[str]) -> None:
-    """Assert that invalid CLI arguments exit before downloading."""
-    def fake_check_ffmpeg() -> bool:
-        return True
+def test_download_interrupt_keeps_only_completed_records(folder: Path) -> None:
+    def fake_download(options: dict, video_id: str) -> int:
+        if video_id == "interrupted":
+            raise KeyboardInterrupt
+        return _finish_download(options, video_id)
 
-    def should_not_download(*args: object, **kwargs: object) -> None:
-        raise AssertionError("Invalid CLI arguments must not start a download")
+    status, log = _PlaylistRun([_entry("ok"), _entry("interrupted")], download=fake_download).run(folder)
+    assert status == 130
+    assert "[STOP] Run interrupted" in log and "Not processed:  1" in log
+    assert set(_manifest_on_disk(folder)["videos"]) == {"ok"}
+    assert archiver._read_archived_ids(folder / archiver.ARCHIVE_FILENAME) == {"ok"}
 
-    original_argv = sys.argv
-    original_check_ffmpeg = download.check_ffmpeg
-    original_download_playlist = download.download_playlist
-    download.check_ffmpeg = fake_check_ffmpeg
-    download.download_playlist = should_not_download
-    sys.argv = ["main.py", *arguments]
-    try:
+
+def test_interrupted_manifest_publication_is_reported_as_conflict(folder: Path) -> None:
+    _write_manifest(folder)
+    playlist = _PlaylistRun([_entry("video")])
+    with patch.object(archiver, "_write_manifest", side_effect=KeyboardInterrupt):
+        status, log = playlist.run(folder)
+    assert status == 130 and "Saved:" not in log
+    assert _manifest_on_disk(folder)["videos"] == {}
+    assert archiver._read_archived_ids(folder / archiver.ARCHIVE_FILENAME) == {"video"}
+    assert (folder / "01 - video.opus").is_file()
+    before = _snapshot(folder)
+
+    next_run = _PlaylistRun([_entry("video")])
+    status, log = next_run.run(folder)
+    assert status == 1
+    assert "No manifest entry or known file" in log and "No manifest mapping" in log
+    assert not next_run.attempts and _snapshot(folder) == before
+
+
+def test_manifest_publication_is_atomic(folder: Path) -> None:
+    _write_manifest(folder)
+    old = _snapshot(folder)
+    runtime = folder / archiver.RUNTIME_TEMP_DIRECTORY
+    assert not list(runtime.iterdir())
+    with patch.object(archiver.os, "replace", side_effect=OSError("simulated publication failure")):
         try:
-            with contextlib.redirect_stderr(io.StringIO()):
-                download.main()
-        except SystemExit as error:
-            assert error.code == 2
-        else:
-            raise AssertionError("Expected invalid CLI arguments to exit with code 2")
-    finally:
-        sys.argv = original_argv
-        download.check_ffmpeg = original_check_ffmpeg
-        download.download_playlist = original_download_playlist
-
-
-def test_reordered_playlist_does_not_change_manifest(output_dir: Path) -> None:
-    legacy_filename = "02 - Legacy Track [legacy-id].opus"
-    existing_filename = "05 - Existing Track.opus"
-    (output_dir / legacy_filename).write_bytes(b"legacy")
-    (output_dir / existing_filename).write_bytes(b"existing")
-    archive_path = output_dir / download.ARCHIVE_FILENAME
-    archive_path.write_text("youtube legacy-id\nyoutube existing-id\n", encoding="utf-8")
-    download._write_manifest(output_dir / download.MANIFEST_FILENAME, _manifest({
-        "legacy-id": {"local_number": 2, "filename": legacy_filename},
-        "existing-id": {"local_number": 5, "filename": existing_filename},
-    }))
-    downloaded_ids: list[str] = []
-
-    @contextlib.contextmanager
-    def fake_youtube_dl(options: dict):
-        del options
-        yield SimpleNamespace(extract_info=lambda url, download: {
-            "id": "playlist-id",
-            "title": "Playlist",
-            "entries": [
-                {"id": "existing-id", "title": "Existing Track", "url": "existing-id"},
-                {"id": "legacy-id", "title": "Legacy Track", "url": "legacy-id"},
-                {"id": "new-id", "title": "New Track", "url": "new-id"},
-            ],
-        })
-
-    def fake_download_single_video(
-        url: str,
-        opts: dict,
-        index: int,
-        index_width: int,
-        max_retries: int,
-        output_dir: Path | None = None,
-        video_id: str = "",
-        use_video_cover: bool = True,
-    ) -> tuple[bool, str, Path | None]:
-        del url, opts, max_retries, use_video_cover
-        assert output_dir is not None
-        assert (video_id, index, index_width) == ("new-id", 6, 2)
-        output_path = output_dir / "06 - New Track.opus"
-        output_path.write_bytes(b"new")
-        with archive_path.open("a", encoding="utf-8") as archive:
-            archive.write("youtube new-id\n")
-        downloaded_ids.append(video_id)
-        return True, "", output_path
-
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    original_download_single_video = download.download_single_video
-    download.yt_dlp.YoutubeDL = fake_youtube_dl
-    download.download_single_video = fake_download_single_video
-    try:
-        assert download.download_playlist(
-            "https://example.invalid/playlist",
-            output_dir,
-            "opus",
-            create_archive=False,
-            use_video_cover=False,
-        ) == 0
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-        download.download_single_video = original_download_single_video
-        download._remove_runtime_temp_dir(output_dir)
-
-    manifest = download._load_manifest(output_dir / download.MANIFEST_FILENAME, "playlist-id")
-    assert downloaded_ids == ["new-id"]
-    assert manifest["videos"]["legacy-id"] == {"local_number": 2, "filename": legacy_filename}
-    assert manifest["videos"]["existing-id"] == {"local_number": 5, "filename": existing_filename}
-    assert manifest["videos"]["new-id"]["local_number"] == 6
-    assert manifest["videos"]["new-id"]["filename"] == "06 - New Track.opus"
-
-
-def test_manifest_file_missing_is_a_conflict(output_dir: Path) -> None:
-    manifest = _manifest({"missing": {"local_number": 1, "filename": "01 - Track.opus"}})
-    _assert_raises("missing", lambda: download._validate_manifest_files(manifest, output_dir))
-
-
-def test_local_file_missing_from_manifest_is_a_conflict(output_dir: Path) -> None:
-    _record(output_dir, 1)
-    _assert_raises("missing from manifest", lambda: download._validate_manifest_files(_manifest(), output_dir))
-
-
-def test_duplicate_visible_number_is_a_conflict(output_dir: Path) -> None:
-    manifest = _manifest({"first": _record(output_dir, 1), "second": _record(output_dir, 1)})
-    _assert_raises("Duplicate local number", lambda: download._validate_manifest_files(manifest, output_dir))
-
-
-def test_atomic_manifest_write_uses_runtime_temporary_file(output_dir: Path) -> None:
-    manifest_path = output_dir / download.MANIFEST_FILENAME
-    download._write_manifest(manifest_path, _manifest())
-    assert manifest_path.is_file()
-    runtime_dir = output_dir / download.RUNTIME_TEMP_DIRECTORY
-    assert not list(runtime_dir.glob(f"{manifest_path.name}.tmp"))
-
-
-def test_manifest_write_failure_preserves_existing_manifest(output_dir: Path) -> None:
-    manifest_path = output_dir / download.MANIFEST_FILENAME
-    manifest_path.write_text("{\"previous\": true}\n", encoding="utf-8")
-
-    def fail_replace(source: Path, destination: Path) -> None:
-        del source, destination
-        raise OSError("simulated publication failure")
-
-    original_replace = download.os.replace
-    download.os.replace = fail_replace
-    try:
-        try:
-            download._write_manifest(manifest_path, _manifest())
+            _write_manifest(folder, {"added": {"local_number": 1, "filename": "01 - Track.opus"}})
         except OSError as error:
             assert "publication failure" in str(error)
         else:
-            raise AssertionError("Expected manifest publication to fail")
-    finally:
-        download.os.replace = original_replace
-
-    assert manifest_path.read_text(encoding="utf-8") == "{\"previous\": true}\n"
-    download._remove_runtime_temp_dir(output_dir)
+            raise AssertionError("Expected failed manifest publication")
+    assert _snapshot(folder) == old
 
 
-def test_7z_creation_is_atomic_and_never_overwrites(output_dir: Path) -> None:
-    (output_dir / "01 - Track.opus").write_bytes(b"audio")
-    (output_dir / download.ARCHIVE_FILENAME).write_text("youtube id\n")
-    download._write_manifest(output_dir / download.MANIFEST_FILENAME, _manifest({"id": {
-        "local_number": 1,
-        "filename": "01 - Track.opus",
-    }}))
-    captured_filters: list[object] = []
-    original_7z_file = download.py7zr.SevenZipFile
+def test_manifest_rejects_ambiguous_or_unknown_state(folder: Path) -> None:
+    path = folder / archiver.MANIFEST_FILENAME
+    path.write_text(json.dumps({**_manifest(), "unexpected": True}), encoding="utf-8")
+    _fail_with("manifest root", lambda: archiver._inspect_collection(folder))
 
-    def capture_7z_file(*args: object, **kwargs: object) -> object:
-        captured_filters.append(kwargs["filters"])
-        return original_7z_file(*args, **kwargs)
+    record = {"local_number": 1, "filename": "01 - Track.opus"}
+    _write_manifest(folder, {"a": record, "b": record})
+    _fail_with("Duplicate local number", lambda: archiver._inspect_collection(folder))
 
-    download.py7zr.SevenZipFile = capture_7z_file
-    try:
-        archive_path = download.create_zip(output_dir, zip_name="collection")
-    finally:
-        download.py7zr.SevenZipFile = original_7z_file
+    path.unlink()
+    _audio(folder, "01 - Track.opus")
+    _fail_with("Existing collection has no manifest", lambda: archiver._inspect_collection(folder))
 
+
+def test_7z_contains_collection_state_and_does_not_overwrite(folder: Path) -> None:
+    _write_existing(folder, {"video": (1, "01 - Track.opus")})
+    real_7z = archiver.py7zr.SevenZipFile
+    with patch.object(archiver.py7zr, "SevenZipFile", wraps=real_7z) as write_7z:
+        archive_path = archiver.create_zip(folder, zip_name="collection")
     assert archive_path is not None
-    with download.py7zr.SevenZipFile(str(archive_path), mode="r") as archive:
-        assert {
-            "01 - Track.opus",
-            download.ARCHIVE_FILENAME,
-            download.MANIFEST_FILENAME,
-        } <= set(archive.getnames())
-    assert captured_filters == [[{"id": download.py7zr.FILTER_COPY}]]
-    original_archive = archive_path.read_bytes()
-    assert not list((output_dir / download.RUNTIME_TEMP_DIRECTORY).glob(".tmp_archive_*.7z"))
-    assert download.create_zip(output_dir, zip_name="collection") is None
-    assert archive_path.read_bytes() == original_archive
+    assert write_7z.call_args.kwargs["filters"] == [{"id": archiver.py7zr.FILTER_COPY}]
+    with real_7z(archive_path, "r") as archive:
+        assert set(archive.getnames()) == {"01 - Track.opus", archiver.ARCHIVE_FILENAME, archiver.MANIFEST_FILENAME}
+    original = archive_path.read_bytes()
+    assert archiver.create_zip(folder, zip_name="collection") is None
+    assert archive_path.read_bytes() == original
+    with patch.object(archiver, "datetime", SimpleNamespace(now=lambda: datetime(2000, 1, 2, 3, 4))):
+        first = archiver.create_zip(folder, playlist_title="Collection")
+        second = archiver.create_zip(folder, playlist_title="Collection")
+    assert first and first.name == "Collection_2000-01-02_0304.7z"
+    assert second and second.name == "Collection_2000-01-02_0304_2.7z"
 
 
-def test_7z_requires_manifest_and_yt_dlp_archive(output_dir: Path) -> None:
-    (output_dir / "01 - Track.opus").write_bytes(b"audio")
-    assert download.create_zip(output_dir, zip_name="collection") is None
-    (output_dir / download.ARCHIVE_FILENAME).write_text("youtube id\n", encoding="utf-8")
-    assert download.create_zip(output_dir, zip_name="collection") is None
-    (output_dir / download.ARCHIVE_FILENAME).unlink()
-    download._write_manifest(output_dir / download.MANIFEST_FILENAME, _manifest({"id": {
-        "local_number": 1,
-        "filename": "01 - Track.opus",
-    }}))
-    assert download.create_zip(output_dir, zip_name="collection") is None
+def test_7z_requires_both_state_files_and_skips_an_existing_snapshot(folder: Path) -> None:
+    assert archiver.create_zip(folder, zip_name="fixture") is None
+    _write_manifest(folder)
+    assert archiver.create_zip(folder, zip_name="fixture") is None
+    _write_existing(folder, {"video": (1, "01 - Track.opus")})
+    snapshot = folder / "existing.7z"
+    snapshot.write_bytes(b"existing")
+    runtime = folder / archiver.RUNTIME_TEMP_DIRECTORY
+    (runtime / "interrupted-cache").write_bytes(b"leftover")
+    with patch.object(archiver, "create_zip") as create:
+        status, log = _PlaylistRun([_entry("video")]).run(folder, create_archive=True)
+    assert status == 0
+    assert "Cleared temporary files" in log and "[ZIP] Skipped" in log
+    create.assert_not_called()
+    assert snapshot.read_bytes() == b"existing"
+    assert not runtime.exists()
 
 
-def test_default_7z_name_uses_a_unique_suffix_on_collision(output_dir: Path) -> None:
-    (output_dir / "01 - Track.opus").write_bytes(b"audio")
-    (output_dir / download.ARCHIVE_FILENAME).write_text("youtube id\n", encoding="utf-8")
-    download._write_manifest(output_dir / download.MANIFEST_FILENAME, _manifest({"id": {
-        "local_number": 1,
-        "filename": "01 - Track.opus",
-    }}))
-    original_datetime = download.datetime
-    download.datetime = SimpleNamespace(now=lambda: original_datetime(2026, 1, 2, 3, 4))
-    try:
-        first_archive = download.create_zip(output_dir, playlist_title="collection")
-        second_archive = download.create_zip(output_dir, playlist_title="collection")
-    finally:
-        download.datetime = original_datetime
+def test_failed_hd_cover_keeps_existing_audio_and_thumbnail(folder: Path) -> None:
+    media = _audio(folder, "01 - Track.opus")
+    original = media.read_bytes()
+    video = {"duration": 8, "formats": [{
+        "url": "https://example.invalid/video", "vcodec": "h264", "acodec": "none", "height": 720,
+    }]}
 
-    assert first_archive is not None
-    assert second_archive is not None
-    assert first_archive.name == "collection_2026-01-02_0304.7z"
-    assert second_archive.name == "collection_2026-01-02_0304_2.7z"
-
-
-def test_existing_7z_skips_archiving_without_downloads(output_dir: Path) -> None:
-    media_path = output_dir / "01 - Track.opus"
-    media_path.write_bytes(b"audio")
-    archive_path = output_dir / download.ARCHIVE_FILENAME
-    archive_path.write_text("youtube video-id\n", encoding="utf-8")
-    download._write_manifest(output_dir / download.MANIFEST_FILENAME, _manifest({"video-id": {
-        "local_number": 1,
-        "filename": media_path.name,
-    }}))
-    (output_dir / "existing.7z").write_bytes(b"archive")
-
-    @contextlib.contextmanager
-    def fake_youtube_dl(options: dict):
-        del options
-        yield SimpleNamespace(extract_info=lambda url, download: {
-            "id": "playlist-id",
-            "title": "Playlist",
-            "entries": [{"id": "video-id", "title": "Track", "url": "video-id"}],
-        })
-
-    def should_not_create_zip(
-        output_dir: Path,
-        zip_name: str | None = None,
-        playlist_title: str = "download",
-    ) -> Path | None:
-        del output_dir, zip_name, playlist_title
-        raise AssertionError("Existing 7z must skip archive creation without downloads")
-
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    original_create_zip = download.create_zip
-    download.yt_dlp.YoutubeDL = fake_youtube_dl
-    download.create_zip = should_not_create_zip
-    try:
-        assert download.download_playlist(
-            "https://example.invalid/playlist",
-            output_dir,
-            "opus",
-            create_archive=True,
-        ) == 0
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-        download.create_zip = original_create_zip
-        download._remove_runtime_temp_dir(output_dir)
-
-
-def test_cover_processing_failure_keeps_the_existing_thumbnail(output_dir: Path) -> None:
-    audio_path = output_dir / "01 - Track.opus"
-    audio_path.write_bytes(b"existing thumbnail")
-
-    @contextlib.contextmanager
-    def fake_youtube_dl(options: dict):
-        yield SimpleNamespace(extract_info=lambda url, download: {
-            "duration": 1,
-            "formats": [{"url": "https://example.invalid/video", "vcodec": "h264", "acodec": "none", "height": 720}],
-        })
-
-    def fake_extract(video_url: str, midpoint: int, frame_path: Path, http_headers: dict) -> bool:
-        frame_path.write_bytes(b"frame" * 300)
+    def extract_frame(_url: str, midpoint: int, output: Path, _headers: dict) -> bool:
+        assert midpoint == 4
+        output.write_bytes(b"fixture frame")
         return True
 
-    def fail_replace_cover(audio_path: Path, image_path: Path) -> bool:
-        del image_path
-        audio_path.write_bytes(b"failed replacement")
+    def fail_embed(working_audio: Path, _image: Path) -> bool:
+        assert working_audio != media
+        working_audio.write_bytes(b"simulated partial edit")
         return False
 
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    original_extract = download._extract_video_frame
-    original_replace_cover = download._replace_cover_art
-    download.yt_dlp.YoutubeDL = fake_youtube_dl
-    download._extract_video_frame = fake_extract
-    download._replace_cover_art = fail_replace_cover
-    try:
-        download._apply_video_frame_cover("https://example.invalid/video", output_dir, 1, "video-id")
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-        download._extract_video_frame = original_extract
-        download._replace_cover_art = original_replace_cover
-
-    assert audio_path.read_bytes() == b"existing thumbnail"
-    runtime_dir = output_dir / download.RUNTIME_TEMP_DIRECTORY
-    assert not list(runtime_dir.glob(".tmp_cover_audio_*"))
-    assert not list(runtime_dir.glob(".tmp_cover_*"))
-
-
-def test_interrupted_runtime_directory_is_cleaned_before_downloads(output_dir: Path) -> None:
-    media_path = output_dir / "01 - Track.opus"
-    media_path.write_bytes(b"audio")
-    archive_path = output_dir / download.ARCHIVE_FILENAME
-    archive_path.write_text("youtube video-id\n", encoding="utf-8")
-    manifest_path = output_dir / download.MANIFEST_FILENAME
-    download._write_manifest(manifest_path, _manifest({"video-id": {
-        "local_number": 1,
-        "filename": media_path.name,
-    }}))
-    download._remove_runtime_temp_dir(output_dir)
-    runtime_dir = output_dir / download.RUNTIME_TEMP_DIRECTORY
-    runtime_dir.mkdir()
-    (runtime_dir / "dependency-cache").write_bytes(b"temporary")
-
-    @contextlib.contextmanager
-    def fake_youtube_dl(options: dict):
-        del options
-        yield SimpleNamespace(extract_info=lambda url, download: {
-            "id": "playlist-id",
-            "title": "Playlist",
-            "entries": [{"id": "video-id", "title": "Track", "url": "video-id"}],
-        })
-
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    download.yt_dlp.YoutubeDL = fake_youtube_dl
-    try:
-        assert download.download_playlist(
-            "https://example.invalid/playlist",
-            output_dir,
-            "opus",
-            create_archive=False,
-        ) == 0
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-
-    assert not (runtime_dir / "dependency-cache").exists()
-    assert media_path.read_bytes() == b"audio"
-    assert archive_path.read_text(encoding="utf-8") == "youtube video-id\n"
-    assert manifest_path.is_file()
-    download._remove_runtime_temp_dir(output_dir)
-
-
-def test_empty_collection_starts_at_one(output_dir: Path) -> None:
-    assert download._next_local_number(_manifest()) == 1
-
-
-def test_manifest_rejects_a_different_playlist(output_dir: Path) -> None:
-    manifest_path = output_dir / download.MANIFEST_FILENAME
-    download._write_manifest(manifest_path, _manifest())
-    _assert_raises("different playlist", lambda: download._load_manifest(manifest_path, "other-playlist"))
-
-
-def test_unmanaged_media_name_is_a_conflict(output_dir: Path) -> None:
-    (output_dir / "old track.opus").write_bytes(b"audio")
-    _assert_raises("Unmanaged media filename", lambda: download._validate_manifest_files(_manifest(), output_dir))
-
-
-def test_new_media_template_omits_the_video_id(output_dir: Path) -> None:
-    options = download.build_yt_dlp_opts(output_dir, output_dir / download.ARCHIVE_FILENAME, "opus")
-    assert "%(id)s" not in options["outtmpl"]
-    assert options["paths"]["temp"] == str(output_dir / download.RUNTIME_TEMP_DIRECTORY)
-
-
-def test_format_presets_configure_expected_audio_processing(output_dir: Path) -> None:
-    expected_codecs = {
-        "opus": ("opus", None),
-        "best": ("best", None),
-        "mp3": ("mp3", "320"),
-        "flac": ("flac", "0"),
-        "wav": ("wav", "0"),
-    }
-
-    assert set(expected_codecs) == set(download.FORMAT_PRESETS)
-    for fmt, (codec, quality) in expected_codecs.items():
-        options = download.build_yt_dlp_opts(
-            output_dir,
-            output_dir / download.ARCHIVE_FILENAME,
-            fmt,
-        )
-        audio_processors = [
-            processor for processor in options["postprocessors"]
-            if processor["key"] == "FFmpegExtractAudio"
-        ]
-        assert len(audio_processors) == 1
-        audio_processor = audio_processors[0]
-        assert audio_processor["preferredcodec"] == codec
-        assert options["download_archive"] == str(output_dir / download.ARCHIVE_FILENAME)
-        assert options["retries"] == options["fragment_retries"] == 0
-        assert options["writethumbnail"] is (fmt != "wav")
-        if quality is None:
-            assert "preferredquality" not in audio_processor
-        else:
-            assert audio_processor["preferredquality"] == quality
-        postprocessor_keys = {processor["key"] for processor in options["postprocessors"]}
-        if fmt == "wav":
-            assert "EmbedThumbnail" not in postprocessor_keys
-        else:
-            assert "EmbedThumbnail" in postprocessor_keys
-
-    opus_options = download.build_yt_dlp_opts(
-        output_dir,
-        output_dir / download.ARCHIVE_FILENAME,
-        "opus",
-    )
-    assert opus_options["format"] == "bestaudio[acodec=opus]/bestaudio/best"
-    assert opus_options["retries"] == 0
-    assert opus_options["fragment_retries"] == 0
-
-    wav_options = download.build_yt_dlp_opts(
-        output_dir,
-        output_dir / download.ARCHIVE_FILENAME,
-        "wav",
-    )
-    assert wav_options["writethumbnail"] is False
-    assert {processor["key"] for processor in wav_options["postprocessors"]} == {
-        "FFmpegExtractAudio",
-        "FFmpegMetadata",
-    }
-
-
-def test_cli_forwards_defaults(output_dir: Path) -> None:
-    url = "https://example.invalid/playlist"
-    arguments, cleaned_output_dirs = _run_cli([url])
-
-    assert arguments == {
-        "url": url,
-        "output_dir": Path("./downloads").resolve(),
-        "fmt": "opus",
-        "retries": download.MAX_RETRIES,
-        "cookies_from_browser": None,
-        "use_video_cover": True,
-        "zip_name": None,
-        "create_archive": True,
-        "dry_run": False,
-    }
-    assert cleaned_output_dirs == [Path("./downloads").resolve()]
-
-
-def test_cli_forwards_format_and_output_alias(output_dir: Path) -> None:
-    url = "https://example.invalid/playlist"
-    custom_output = output_dir / "collection"
-
-    arguments, _ = _run_cli(["-f", "mp3", "--output", str(custom_output), url])
-    assert arguments["fmt"] == "mp3"
-    assert arguments["output_dir"] == custom_output.resolve()
-
-
-def test_cli_forwards_optional_values_and_switches(output_dir: Path) -> None:
-    url = "https://example.invalid/playlist"
-    custom_output = output_dir / "collection"
-
-    arguments, _ = _run_cli([
-        "--retries", "3",
-        "--cookies-from-browser", "firefox",
-        "--output", str(custom_output),
-        url,
-    ])
-    assert arguments["retries"] == 3
-    assert arguments["cookies_from_browser"] == "firefox"
-    assert arguments["output_dir"] == custom_output.resolve()
-
-    arguments, _ = _run_cli(["--no-video-cover", "--no-zip", url])
-    assert arguments["use_video_cover"] is False
-    assert arguments["create_archive"] is False
-
-    arguments, _ = _run_cli(["--no-zip", "--zip-name", "collection", url])
-    assert arguments["zip_name"] == "collection"
-    assert arguments["create_archive"] is False
-
-    arguments, cleaned_output_dirs = _run_cli(["--dry-run", url])
-    assert arguments["dry_run"] is True
-    assert arguments["create_archive"] is False
-    assert not cleaned_output_dirs
-
-
-def test_cli_skips_yt_dlp_version_check(output_dir: Path) -> None:
-    url = "https://example.invalid/playlist"
-    version_checks: list[bool] = []
-
-    _run_cli(["--skip-version-check", url], version_checks)
-    assert not version_checks
-
-    _run_cli([url], version_checks)
-    assert version_checks == [True]
-
-
-def test_yt_dlp_update_confirmation_allows_noninteractive_runs(output_dir: Path) -> None:
-    def fake_available_yt_dlp_update() -> str:
-        return "2030.01.01"
-
-    def answer_yes(prompt: str) -> str:
-        return "yes"
-
-    def answer_no(prompt: str) -> str:
-        return "no"
-
-    original_available_yt_dlp_update = download._available_yt_dlp_update
-    original_input = builtins.input
-    original_stdin = sys.stdin
-    download._available_yt_dlp_update = fake_available_yt_dlp_update
-    try:
-        sys.stdin = SimpleNamespace(isatty=lambda: True)
-        builtins.input = answer_yes
-        with contextlib.redirect_stdout(io.StringIO()):
-            assert download._confirm_yt_dlp_update()
-
-        builtins.input = answer_no
-        with contextlib.redirect_stdout(io.StringIO()):
-            assert not download._confirm_yt_dlp_update()
-
-        sys.stdin = io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()):
-            assert download._confirm_yt_dlp_update()
-    finally:
-        download._available_yt_dlp_update = original_available_yt_dlp_update
-        builtins.input = original_input
-        sys.stdin = original_stdin
-
-
-def test_cli_rejects_missing_or_invalid_arguments(output_dir: Path) -> None:
-    url = "https://example.invalid/playlist"
-    _assert_cli_error([])
-    _assert_cli_error(["--format", "invalid", url])
-    _assert_cli_error(["--cookies-from-browser", "invalid", url])
-    _assert_cli_error(["--retries", "0", url])
-
-
-def test_clean_url_removes_shell_escapes_and_tracking(output_dir: Path) -> None:
-    assert download.clean_url(r"https://example.invalid/playlist\?list=playlist-id\&si=tracking") == "https://example.invalid/playlist?list=playlist-id"
-
-
-def test_dry_run_does_not_create_collection_state(output_dir: Path) -> None:
-    # Simulate yt-dlp locally; tests never use a real playlist or network request.
-    analysis_options: list[dict] = []
-
-    @contextlib.contextmanager
-    def fake_youtube_dl(options: dict):
-        analysis_options.append(options)
-        yield SimpleNamespace(extract_info=lambda url, download: {
-            "id": "playlist-id",
-            "title": "Playlist",
-            "entries": [{"id": "new-id", "title": "New Track", "url": "new-id"}],
-        })
-
-    def should_not_download(
-        url: str,
-        opts: dict,
-        index: int,
-        index_width: int,
-        max_retries: int,
-        output_dir: Path | None = None,
-        video_id: str = "",
-        use_video_cover: bool = True,
-    ) -> tuple[bool, str, Path | None]:
-        del url, opts, index, index_width, max_retries, output_dir, video_id, use_video_cover
-        raise AssertionError("Dry run must not start a download")
-
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    original_download_single_video = download.download_single_video
-    download.yt_dlp.YoutubeDL = fake_youtube_dl
-    download.download_single_video = should_not_download
-    try:
-        stdout = io.StringIO()
-        with contextlib.redirect_stdout(stdout):
-            assert download.download_playlist(
-                "https://example.invalid/playlist",
-                output_dir,
-                "opus",
-                create_archive=False,
-                dry_run=True,
-            ) == 0
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-        download.download_single_video = original_download_single_video
-
-    assert not (output_dir / download.MANIFEST_FILENAME).exists()
-    assert not (output_dir / download.ARCHIVE_FILENAME).exists()
-    assert download._media_files(output_dir) == []
-    assert not (output_dir / download.RUNTIME_TEMP_DIRECTORY).exists()
-    assert analysis_options[0]["writethumbnail"] is False
-    assert analysis_options[0]["write_all_thumbnails"] is False
-    assert analysis_options[0]["postprocessors"] == []
-    summary = stdout.getvalue().split("DRY-RUN SUMMARY", 1)[1]
-    assert "Would download: 1" in summary
-    assert "Downloaded:     0" in summary
-
-
-def test_manifest_schema_rejects_unknown_root_fields(output_dir: Path) -> None:
-    manifest_path = output_dir / download.MANIFEST_FILENAME
-    invalid_manifest = _manifest()
-    invalid_manifest["unexpected"] = True
-    manifest_path.write_text(json.dumps(invalid_manifest), encoding="utf-8")
-
-    _assert_raises("manifest root", lambda: download._load_manifest(manifest_path, "playlist-id"))
-
-
-def test_manifest_record_requires_an_archive_entry(output_dir: Path) -> None:
-    manifest = _manifest({"video-id": _record(output_dir, 1)})
-
-    _assert_raises(
-        "missing from yt-dlp archive",
-        lambda: download._validate_collection_state(manifest, output_dir, set()),
-    )
-
-
-def test_archive_entry_requires_a_manifest_record(output_dir: Path) -> None:
-    _assert_raises(
-        "missing from manifest",
-        lambda: download._validate_collection_state(_manifest(), output_dir, {"video-id"}),
-    )
-
-
-def test_exhausted_retries_are_summarized_without_reserving_a_local_number(output_dir: Path) -> None:
-    playlist = {
-        "id": "playlist-id",
-        "title": "Playlist",
-        "entries": [
-            {"id": "failed-id", "title": "Fails", "url": "failed-id"},
-            {"id": "complete-id", "title": "Completes", "url": "complete-id"},
-        ],
-    }
-    failed_ids = {"failed-id"}
-    attempts: list[str] = []
-    waits: list[int] = []
-    archive_path = output_dir / download.ARCHIVE_FILENAME
-    error_prefix = "A repeated transport error prevented the download. " * 4
-
-    @contextlib.contextmanager
-    def fake_youtube_dl(options: dict):
-        if "download_archive" not in options:
-            yield SimpleNamespace(extract_info=lambda url, download: playlist)
-            return
-
-        def fake_download(urls: list[str]) -> int:
-            video_id = urls[0].rsplit("=", 1)[-1]
-            attempts.append(video_id)
-            logger = options["logger"]
-            logger.debug("[download] Raw yt-dlp status")
-            options["progress_hooks"][0]({"status": "downloading", "downloaded_bytes": 1, "total_bytes": 2})
-            if video_id in failed_ids:
-                logger.warning("Repeated extractor warning")
-                logger.error(f"ERROR: {error_prefix}\nDetails for attempt {len(attempts)}.")
-                return 1
-
-            output_path = Path(options["outtmpl"] % {"title": video_id, "ext": "opus"})
-            output_path.write_bytes(b"audio")
-            with archive_path.open("a", encoding="utf-8") as archive:
-                archive.write(f"youtube {video_id}\n")
-            return 0
-
-        yield SimpleNamespace(download=fake_download)
-
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    original_sleep = download.time.sleep
-    download.yt_dlp.YoutubeDL = fake_youtube_dl
-    download.time.sleep = waits.append
-    try:
-        stdout = io.StringIO()
-        with contextlib.redirect_stdout(stdout):
-            assert download.download_playlist(
-                "https://example.invalid/playlist",
-                output_dir,
-                "opus",
-                retries=3,
-                create_archive=False,
-                use_video_cover=False,
-            ) == 1
-        assert attempts == ["failed-id", "failed-id", "failed-id", "complete-id"]
-        assert waits == [5, 10]
-        log = stdout.getvalue()
-        assert log.count("Repeated extractor warning") == 1
-        assert "Raw yt-dlp status" not in log
-        assert "\r" not in log
-        assert "[OK] [2/2] Saved: 1 - complete-id.opus" in log
-        assert log.count("[WAIT]") == 2
-        summary = log.split("[INFO] SUMMARY", 1)[1]
-        assert "Downloaded:     1" in summary
-        assert "Failed:         1" in summary
-        assert "FAILED VIDEOS:" in summary
-        assert "Fails (https://www.youtube.com/watch?v=failed-id)" in summary
-        assert f"Error: {error_prefix}Details for attempt 3." in summary
-        first_manifest = download._load_manifest(output_dir / download.MANIFEST_FILENAME, "playlist-id")
-        assert first_manifest["videos"]["complete-id"]["local_number"] == 1
-        assert "failed-id" not in first_manifest["videos"]
-
-        failed_ids.clear()
-        assert download.download_playlist(
-            "https://example.invalid/playlist",
-            output_dir,
-            "opus",
-            create_archive=False,
-            use_video_cover=False,
-        ) == 0
-        final_manifest = download._load_manifest(output_dir / download.MANIFEST_FILENAME, "playlist-id")
-        assert final_manifest["videos"]["failed-id"]["local_number"] == 2
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-        download.time.sleep = original_sleep
-        download._remove_runtime_temp_dir(output_dir)
-
-
-def test_download_single_video_requires_media_output(output_dir: Path) -> None:
-    @contextlib.contextmanager
-    def fake_youtube_dl(options: dict):
-        del options
-        yield SimpleNamespace(download=lambda urls: 0)
-
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    download.yt_dlp.YoutubeDL = fake_youtube_dl
-    try:
-        success, error, output_path = download.download_single_video(
-            "https://example.invalid/video",
-            download.build_yt_dlp_opts(output_dir, output_dir / download.ARCHIVE_FILENAME, "opus"),
-            index=1,
-            index_width=2,
-            max_retries=1,
-            output_dir=output_dir,
-            video_id="video-id",
-            use_video_cover=False,
-        )
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-
-    assert not success
-    assert "without creating an audio file" in error
-    assert output_path is None
-
-
-def test_download_requires_archive_entry_before_manifest_write(output_dir: Path) -> None:
-    playlist = {
-        "id": "playlist-id",
-        "title": "Playlist",
-        "entries": [{"id": "video-id", "title": "Track", "url": "video-id"}],
-    }
-
-    @contextlib.contextmanager
-    def fake_youtube_dl(options: dict):
-        yield SimpleNamespace(extract_info=lambda url, download: playlist)
-
-    def fake_download_single_video(
-        url: str,
-        opts: dict,
-        index: int,
-        index_width: int,
-        max_retries: int,
-        output_dir: Path | None = None,
-        video_id: str = "",
-        use_video_cover: bool = True,
-    ) -> tuple[bool, str, Path | None]:
-        del url, opts, max_retries, video_id, use_video_cover
-        assert output_dir is not None
-        output_path = output_dir / f"{str(index).zfill(index_width)} - Track.opus"
-        output_path.write_bytes(b"audio")
-        return True, "", output_path
-
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    original_download_single_video = download.download_single_video
-    download.yt_dlp.YoutubeDL = fake_youtube_dl
-    download.download_single_video = fake_download_single_video
-    try:
-        assert download.download_playlist(
-            "https://example.invalid/playlist",
-            output_dir,
-            "opus",
-            create_archive=False,
-            use_video_cover=False,
-        ) == 1
-        manifest = download._load_manifest(output_dir / download.MANIFEST_FILENAME, "playlist-id")
-        assert manifest["videos"] == {}
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-        download.download_single_video = original_download_single_video
-        download._remove_runtime_temp_dir(output_dir)
-
-
-def test_interrupt_keeps_completed_entries_and_leaves_later_video_unmarked(output_dir: Path) -> None:
-    playlist = {
-        "id": "playlist-id",
-        "title": "Playlist",
-        "entries": [
-            {"id": "complete-id", "title": "Complete", "url": "complete-id"},
-            {"id": "interrupted-id", "title": "Interrupted", "url": "interrupted-id"},
-        ],
-    }
-    archive_path = output_dir / download.ARCHIVE_FILENAME
-
-    @contextlib.contextmanager
-    def fake_youtube_dl(options: dict):
-        del options
-        yield SimpleNamespace(extract_info=lambda url, download: playlist)
-
-    def fake_download_single_video(
-        url: str,
-        opts: dict,
-        index: int,
-        index_width: int,
-        max_retries: int,
-        output_dir: Path | None = None,
-        video_id: str = "",
-        use_video_cover: bool = True,
-    ) -> tuple[bool, str, Path | None]:
-        del url, opts, max_retries, use_video_cover
-        if video_id == "interrupted-id":
+    with (
+        patch.object(archiver.yt_dlp, "YoutubeDL", return_value=contextlib.nullcontext(
+            SimpleNamespace(extract_info=lambda _url, download: video),
+        )),
+        patch.object(archiver, "_extract_video_frame", side_effect=extract_frame),
+        patch.object(archiver, "_replace_cover_art", side_effect=fail_embed) as embed,
+    ):
+        archiver._apply_video_frame_cover("https://example.invalid/video", folder, 1, "fixture")
+    embed.assert_called_once()
+    assert media.read_bytes() == original
+    assert not list((folder / archiver.RUNTIME_TEMP_DIRECTORY).iterdir())
+
+
+def test_unknown_cover_height_does_not_retry_the_download(folder: Path) -> None:
+    stream_url = "https://example.invalid/720p"
+    video = {"duration": 8, "formats": [
+        {"url": "https://example.invalid/unknown", "vcodec": "h264", "acodec": "none", "height": None},
+        {"url": stream_url, "vcodec": "h264", "acodec": "none", "height": 720},
+    ]}
+    playlist = _PlaylistRun([_entry("video")], cover_info=video)
+    with patch.object(archiver, "_extract_video_frame", return_value=False) as extract:
+        status, log = playlist.run(folder, use_video_cover=True)
+
+    assert status == 0 and "Saved: 1 - video.opus" in log
+    extract.assert_called_once_with(stream_url, 4, ANY, {})
+    assert playlist.attempts == ["video"] and not playlist.waits
+    assert _manifest_on_disk(folder)["videos"]["video"]["filename"] == "1 - video.opus"
+    assert (folder / "1 - video.opus").read_bytes() == b"fixture download"
+
+
+def test_repair_all_reconciles_every_kind_of_mismatch(folder: Path) -> None:
+    _write_existing(folder, {
+        "keep": (2, "02 - Keep.opus"), "missing-file": (9, "09 - Removed.opus"),
+    })
+    manifest = _manifest_on_disk(folder)
+    (folder / "09 - Removed.opus").unlink()
+    unmatched = _audio(folder, "07 - Missing Archive Row.opus")
+    manifest["videos"]["not-archived"] = {"local_number": 7, "filename": unmatched.name}
+    archiver._write_manifest(folder / archiver.MANIFEST_FILENAME, manifest)
+    orphan = _audio(folder, "04 - No Mapping.opus")
+    archive_path = folder / archiver.ARCHIVE_FILENAME
+    kept = b"youtube keep\r\ngeneric leave-untouched\n"
+    archive_path.write_bytes(kept + b"youtube missing-file\r\nyoutube unknown\nyoutube unknown")
+    backup = folder / "snapshot.7z"
+    backup.write_bytes(b"old snapshot")
+
+    test = _PlaylistRun([_entry("keep"), _entry("missing-file")])
+    status, log = test.run(folder, answers=["a", "y"], interactive=True)
+    assert status == 0
+    assert test.attempts == ["missing-file"]
+    assert archive_path.read_bytes() == kept + b"youtube missing-file\n"
+    new_manifest = _manifest_on_disk(folder)
+    assert new_manifest["videos"]["keep"] == manifest["videos"]["keep"]
+    assert new_manifest["videos"]["missing-file"]["local_number"] == 10
+    assert new_manifest["last_removed_local_number"] == 9
+    assert not unmatched.exists() and not orphan.exists()
+    assert backup.read_bytes() == b"old snapshot"
+    assert "[OK] Removed 4 items" in log
+    assert "Video 'unknown': download archive entry" in log
+    assert "'04 - No Mapping.opus': file '04 - No Mapping.opus'" in log
+    assert not archiver._inspect_collection(folder).conflicts
+    assert not (folder / archiver.RUNTIME_TEMP_DIRECTORY).exists()
+
+
+def test_repair_keeps_higher_removed_number_for_dry_run_and_download(folder: Path) -> None:
+    _write_existing(folder, {"keep": (2, "02 - Keep.opus"), "remove": (7, "07 - Removed.opus")})
+    manifest = _manifest_on_disk(folder)
+    manifest["last_removed_local_number"] = 12
+    archiver._write_manifest(folder / archiver.MANIFEST_FILENAME, manifest)
+    (folder / "07 - Removed.opus").unlink()
+
+    repair = _PlaylistRun([_entry("keep")])
+    status, _ = repair.run(folder, answers=["a", "y"], interactive=True)
+    assert status == 0 and not repair.attempts
+    del manifest["videos"]["remove"]
+    assert _manifest_on_disk(folder) == manifest
+
+    before = _snapshot(folder)
+    test = _PlaylistRun([_entry("new")])
+    status, log = test.run(folder, dry_run=True)
+    assert status == 0 and "Would download: new (local #13)" in log
+    assert not test.attempts and _snapshot(folder) == before
+
+    status, _ = test.run(folder)
+    assert status == 0 and test.attempts == ["new"]
+    assert _manifest_on_disk(folder)["videos"]["new"]["local_number"] == 13
+
+
+def test_ctrl_c_on_fifth_confirmation_does_not_apply_four_yes_answers(folder: Path) -> None:
+    _write_manifest(folder)
+    for number in range(1, 6):
+        _audio(folder, f"{number:02} - Orphan.opus")
+    before = _snapshot(folder)
+    test = _PlaylistRun([_entry("online")])
+    status, log = test.run(folder, answers=["i", "y", "y", "y", "y", KeyboardInterrupt], interactive=True)
+    assert status == 130
+    assert "Repair cancelled; no collection files were changed" in log
+    assert _snapshot(folder) == before
+    assert not test.attempts
+
+
+def test_individual_repair_does_not_touch_declined_or_unmanaged_media(folder: Path) -> None:
+    _write_manifest(folder)
+    first = _audio(folder, "01 - Orphan.opus")
+    second = _audio(folder, "02 - Orphan.opus")
+    unmanaged = _audio(folder, "Unmanaged audio.opus")
+    test = _PlaylistRun([_entry("online")])
+    status, log = test.run(folder, answers=["i", "y", "n"], interactive=True)
+    assert status == 1
+    assert "[OK] Removed 1 item" in log and "2 collection conflicts remain" in log
+    assert not first.exists() and second.is_file() and unmanaged.is_file()
+    assert _manifest_on_disk(folder) == _manifest()
+    assert not test.attempts
+
+
+def test_repair_requires_confirmation_and_the_right_playlist(folder: Path) -> None:
+    _write_manifest(folder)
+    _audio(folder, "01 - Orphan.opus")
+    before = _snapshot(folder)
+    for interactive, dry_run, playlist_id, answers, expected in (
+        (True, True, PLAYLIST_ID, [], "Dry run: no collection files were changed"),
+        (False, False, PLAYLIST_ID, [], "Repair requires an interactive terminal"),
+        (True, False, "wrong-playlist", [], "belongs to a different playlist"),
+        (True, False, PLAYLIST_ID, ["a", ""], "Repair cancelled"),
+    ):
+        test = _PlaylistRun([_entry("online")], playlist_id=playlist_id)
+        status, log = test.run(folder, interactive=interactive, dry_run=dry_run, answers=answers)
+        assert status == 1 and expected in log
+        assert not test.attempts and _snapshot(folder) == before
+        if dry_run or not interactive:
+            assert not test.analysis_options
+
+
+def test_repair_recovers_from_interrupt_and_refuses_to_overwrite_a_new_file(folder: Path) -> None:
+    media = _audio(folder, "03 - Unarchived.opus")
+    _write_manifest(folder, {"not-archived": {"local_number": 3, "filename": media.name}})
+    archive = folder / archiver.ARCHIVE_FILENAME
+    archive.write_bytes(b"youtube without-mapping\r\n")
+    before = _snapshot(folder)
+    replace = archiver._replace_state_file
+
+    def interrupt_after_writing(path: Path, content: bytes) -> None:
+        replace(path, content)
+        if path == archive:
             raise KeyboardInterrupt
-        assert output_dir is not None
-        output_path = output_dir / f"{str(index).zfill(index_width)} - Complete.opus"
-        output_path.write_bytes(b"audio")
-        archive_path.write_text("youtube complete-id\n", encoding="utf-8")
-        return True, "", output_path
 
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    original_download_single_video = download.download_single_video
-    download.yt_dlp.YoutubeDL = fake_youtube_dl
-    download.download_single_video = fake_download_single_video
-    try:
-        stdout = io.StringIO()
-        with contextlib.redirect_stdout(stdout):
-            assert download.download_playlist(
-                "https://example.invalid/playlist",
-                output_dir,
-                "opus",
-                create_archive=False,
-                use_video_cover=False,
-            ) == 130
-        assert "[STOP] Run interrupted" in stdout.getvalue()
-        assert "Not processed:  1" in stdout.getvalue()
-        manifest = download._load_manifest(output_dir / download.MANIFEST_FILENAME, "playlist-id")
-        assert set(manifest["videos"]) == {"complete-id"}
-        assert download._read_archived_ids(archive_path) == {"complete-id"}
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-        download.download_single_video = original_download_single_video
-        download._remove_runtime_temp_dir(output_dir)
+    test = _PlaylistRun([_entry("online")])
+    with patch.object(archiver, "_replace_state_file", side_effect=interrupt_after_writing):
+        status, log = test.run(folder, answers=["a", "y"], interactive=True)
+    assert status == 130 and "The next normal run will roll it back" in log
+    assert not media.exists() and not archive.read_bytes()
+    interrupted = _snapshot(folder)
+    status, log = test.run(folder, dry_run=True)
+    assert status == 1 and "interrupted repair needs recovery" in log
+    assert _snapshot(folder) == interrupted
+
+    media.write_bytes(b"new local file")
+    status, log = test.run(folder)
+    assert status == 1 and "Cannot restore repair without overwriting" in log
+    assert media.read_bytes() == b"new local file"
+    media.unlink()
+    status, log = test.run(folder, answers=["q"], interactive=True)
+    assert status == 1 and "Rolled back an interrupted collection repair" in log
+    assert _snapshot(folder) == before
+    assert not (folder / archiver.RUNTIME_TEMP_DIRECTORY).exists()
 
 
-def test_dry_run_preserves_an_existing_collection(output_dir: Path) -> None:
-    media_path = output_dir / "01 - Track.opus"
-    media_path.write_bytes(b"audio")
-    archive_path = output_dir / download.ARCHIVE_FILENAME
-    archive_path.write_text("youtube video-id\n", encoding="utf-8")
-    manifest_path = output_dir / download.MANIFEST_FILENAME
-    download._write_manifest(manifest_path, _manifest({"video-id": {
-        "local_number": 1,
-        "filename": media_path.name,
-    }}))
-    download._remove_runtime_temp_dir(output_dir)
-    runtime_dir = output_dir / download.RUNTIME_TEMP_DIRECTORY
-    runtime_dir.mkdir()
-    runtime_sentinel = runtime_dir / "existing-runtime-state"
-    runtime_sentinel.write_bytes(b"temporary")
-    before = {
-        path.name: path.read_bytes()
-        for path in (media_path, archive_path, manifest_path)
-    }
-
-    @contextlib.contextmanager
-    def fake_youtube_dl(options: dict):
-        yield SimpleNamespace(extract_info=lambda url, download: {
-            "id": "playlist-id",
-            "title": "Playlist",
-            "entries": [{"id": "video-id", "title": "Track", "url": "video-id"}],
-        })
-
-    def should_not_download(
-        url: str,
-        opts: dict,
-        index: int,
-        index_width: int,
-        max_retries: int,
-        output_dir: Path | None = None,
-        video_id: str = "",
-        use_video_cover: bool = True,
-    ) -> tuple[bool, str, Path | None]:
-        del url, opts, index, index_width, max_retries, output_dir, video_id, use_video_cover
-        raise AssertionError("Dry run must not start a download")
-
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    original_download_single_video = download.download_single_video
-    download.yt_dlp.YoutubeDL = fake_youtube_dl
-    download.download_single_video = should_not_download
-    try:
-        assert download.download_playlist(
-            "https://example.invalid/playlist",
-            output_dir,
-            "opus",
-            create_archive=False,
-            dry_run=True,
-        ) == 0
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-        download.download_single_video = original_download_single_video
-
-    after = {
-        path.name: path.read_bytes()
-        for path in (media_path, archive_path, manifest_path)
-    }
-    assert after == before
-    assert runtime_sentinel.read_bytes() == b"temporary"
-    download._remove_runtime_temp_dir(output_dir)
-
-
-def test_retry_attempts_match_the_requested_limit(output_dir: Path) -> None:
-    attempts: list[dict] = []
-    waits: list[int] = []
-
-    def fail_download(urls: list[str]) -> int:
-        del urls
-        raise RuntimeError("simulated transient failure")
-
-    @contextlib.contextmanager
-    def failing_youtube_dl(options: dict):
-        attempts.append(options)
-        yield SimpleNamespace(download=fail_download)
-
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    original_sleep = download.time.sleep
-    download.yt_dlp.YoutubeDL = failing_youtube_dl
-    download.time.sleep = waits.append
-    try:
-        success, error, output_path = download.download_single_video(
-            "https://example.invalid/video",
-            download.build_yt_dlp_opts(output_dir, output_dir / download.ARCHIVE_FILENAME, "opus"),
-            index=1,
-            index_width=2,
-            max_retries=3,
-        )
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-        download.time.sleep = original_sleep
-
-    assert not success
-    assert "transient failure" in error
-    assert output_path is None
-    assert len(attempts) == 3
-    assert waits == [5, 10]
-
-
-def test_unavailable_error_is_not_retried(output_dir: Path) -> None:
-    attempts: list[dict] = []
-    waits: list[int] = []
-
-    def unavailable_download(urls: list[str]) -> int:
-        del urls
-        raise RuntimeError(
-            "Video unavailable. This video is no longer available because the account was terminated."
-        )
-
-    @contextlib.contextmanager
-    def unavailable_youtube_dl(options: dict):
-        attempts.append(options)
-        yield SimpleNamespace(download=unavailable_download)
-
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    original_sleep = download.time.sleep
-    download.yt_dlp.YoutubeDL = unavailable_youtube_dl
-    download.time.sleep = waits.append
-    try:
-        success, error, output_path = download.download_single_video(
-            "https://example.invalid/video",
-            download.build_yt_dlp_opts(output_dir, output_dir / download.ARCHIVE_FILENAME, "opus"),
-            index=1,
-            index_width=2,
-            max_retries=3,
-        )
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-        download.time.sleep = original_sleep
-
-    assert not success
-    assert "Video unavailable" in error
-    assert output_path is None
-    assert len(attempts) == 1
-    assert not waits
-
-
-def test_unavailable_playlist_entries_are_reported_without_downloads(output_dir: Path) -> None:
-    playlist = {
-        "id": "playlist-id",
-        "title": "Playlist",
-        "entries": [
-            None,
-            {"id": "deleted-id", "title": "[Deleted video]", "url": "deleted-id"},
-            {"id": "private-id", "title": "[Private video]", "url": "private-id"},
-            {"id": "hidden-id", "title": "[Unavailable video]", "url": "hidden-id"},
-            {"id": "complete-id", "title": "Complete", "url": "complete-id"},
-        ],
-    }
-    archive_path = output_dir / download.ARCHIVE_FILENAME
-    downloaded_ids: list[str] = []
-
-    @contextlib.contextmanager
-    def fake_youtube_dl(options: dict):
-        del options
-        yield SimpleNamespace(extract_info=lambda url, download: playlist)
-
-    def fake_download_single_video(
-        url: str,
-        opts: dict,
-        index: int,
-        index_width: int,
-        max_retries: int,
-        output_dir: Path | None = None,
-        video_id: str = "",
-        use_video_cover: bool = True,
-    ) -> tuple[bool, str, Path | None]:
-        del url, opts, max_retries, use_video_cover
-        assert output_dir is not None
-        assert (video_id, index, index_width) == ("complete-id", 1, 1)
-        output_path = output_dir / "1 - Complete.opus"
-        output_path.write_bytes(b"audio")
-        archive_path.write_text("youtube complete-id\n", encoding="utf-8")
-        downloaded_ids.append(video_id)
-        return True, "", output_path
-
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    original_download_single_video = download.download_single_video
-    download.yt_dlp.YoutubeDL = fake_youtube_dl
-    download.download_single_video = fake_download_single_video
-    try:
-        stdout = io.StringIO()
-        with contextlib.redirect_stdout(stdout):
-            assert download.download_playlist(
-                "https://example.invalid/playlist",
-                output_dir,
-                "opus",
-                create_archive=False,
-                use_video_cover=False,
-            ) == 0
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-        download.download_single_video = original_download_single_video
-        download._remove_runtime_temp_dir(output_dir)
-
-    manifest = download._load_manifest(output_dir / download.MANIFEST_FILENAME, "playlist-id")
-    assert downloaded_ids == ["complete-id"]
-    assert set(manifest["videos"]) == {"complete-id"}
-    assert download._read_archived_ids(archive_path) == {"complete-id"}
-    assert stdout.getvalue().count("[GONE]") == 4
-    assert "UNAVAILABLE VIDEOS" in stdout.getvalue()
-
-
-def test_unavailable_error_is_reported_without_persisting_state(output_dir: Path) -> None:
-    playlist = {
-        "id": "playlist-id",
-        "title": "Playlist",
-        "entries": [
-            {"id": "unavailable", "title": None, "url": "unavailable"},
-            {"id": "complete", "title": "Complete", "url": "complete"},
-        ],
-    }
-    archive_path = output_dir / download.ARCHIVE_FILENAME
-    attempts: list[str] = []
-
-    @contextlib.contextmanager
-    def fake_youtube_dl(options: dict):
-        if "download_archive" not in options:
-            yield SimpleNamespace(extract_info=lambda url, download: playlist)
-            return
-
-        def fake_download(urls: list[str]) -> int:
-            attempts.append(urls[0])
-            if urls[0].endswith("unavailable"):
-                raise RuntimeError("Video unavailable. This video is no longer available.")
-            output_path = output_dir / "1 - Complete.opus"
-            output_path.write_bytes(b"audio")
-            archive_path.write_text("youtube complete\n", encoding="utf-8")
-            return 0
-
-        yield SimpleNamespace(download=fake_download)
-
-    original_youtube_dl = download.yt_dlp.YoutubeDL
-    download.yt_dlp.YoutubeDL = fake_youtube_dl
-    try:
-        stdout = io.StringIO()
-        with contextlib.redirect_stdout(stdout):
-            assert download.download_playlist(
-                "https://example.invalid/playlist",
-                output_dir,
-                "opus",
-                retries=3,
-                create_archive=False,
-                use_video_cover=False,
-            ) == 0
-    finally:
-        download.yt_dlp.YoutubeDL = original_youtube_dl
-        download._remove_runtime_temp_dir(output_dir)
-
-    manifest = download._load_manifest(output_dir / download.MANIFEST_FILENAME, "playlist-id")
-    assert attempts == ["https://www.youtube.com/watch?v=unavailable", "https://www.youtube.com/watch?v=complete"]
-    assert set(manifest["videos"]) == {"complete"}
-    assert download._read_archived_ids(archive_path) == {"complete"}
-    assert "[GONE] [1/2] unavailable" in stdout.getvalue()
-    summary = stdout.getvalue().split("UNAVAILABLE VIDEOS", 1)[1]
-    assert "unavailable (https://www.youtube.com/watch?v=unavailable)" in summary
-    assert "Reason: Video unavailable. This video is no longer available." in summary
+def test_preflight_honors_the_collection_lock(folder: Path) -> None:
+    test = _PlaylistRun([_entry("online")])
+    with archiver._lock_collection(folder, dry_run=False):
+        status, log = test.run(folder, dry_run=True)
+    assert status == 1 and "Another process is using this collection" in log
+    assert not test.analysis_options
 
 
 def main() -> None:
-    tests = [value for name, value in globals().items() if name.startswith("test_")]
-    tests.sort(key=lambda test: test.__name__)
+    """Run all tests with isolated temporary directories and report each name."""
+    tests = [test for name, test in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            test(Path(temporary_directory))
-    print(f"[OK] {len(tests)} focused project tests passed")
+        with tempfile.TemporaryDirectory(prefix="vgm-archiver-test-") as directory:
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    test(Path(directory))
+            except Exception:
+                print(f"[FAIL] {test.__name__}", file=sys.stderr, flush=True)
+                raise
+        print(f"[OK] {test.__name__}")
+    print(f"[OK] {len(tests)} project tests passed")
 
 
 if __name__ == "__main__":
