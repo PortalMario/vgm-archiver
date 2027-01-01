@@ -22,6 +22,11 @@
       "type": "integer",
       "minimum": 1
     },
+    "last_removed_local_number": {
+      "description": "Highest local number removed by a confirmed repair. It must not be assigned again.",
+      "type": "integer",
+      "minimum": 1
+    },
     "videos": {
       "type": "object",
       "propertyNames": {

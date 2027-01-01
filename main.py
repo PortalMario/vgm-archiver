@@ -33,10 +33,13 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cache
@@ -52,6 +55,7 @@ except ImportError:
 try:
     import yt_dlp
     from yt_dlp.update import Updater
+    from yt_dlp.utils import locked_file
 except ImportError:
     print("[FAIL] yt-dlp is not installed. Please install:")
     print("       pip install yt-dlp")
@@ -96,6 +100,7 @@ ARCHIVE_FILENAME = ".downloaded_archive.txt"
 MANIFEST_FILENAME = ".playlist_manifest.json"
 MANIFEST_SCHEMA_VERSION = 1
 RUNTIME_TEMP_DIRECTORY = ".tmp_runtime"
+REPAIR_DIRECTORY = "collection_repair"
 MAX_RETRIES = 10          # Per video: number of retry attempts
 RETRY_WAIT_BASE = 5       # Seconds between retries (doubles each time)
 MAX_RETRY_WAIT = 120      # Maximum wait time between retries
@@ -122,22 +127,70 @@ FILENAME_PATTERN = re.compile(r"^(?P<number>\d+) - .+(?: \[[^\[\]]+\])?\.[^.]+$"
 MANIFEST_SCHEMA_PATH = Path(__file__).with_name("playlist_manifest.schema.json")
 
 
-class _UpdateCheckLogger:
-    """Suppress yt-dlp output while probing for an available update."""
+class _QuietYtDlpLogger:
+    """Keep yt-dlp output out of optional update and cover lookups."""
 
     def debug(self, _message: str) -> None:
-        """Discard debug output from the update probe."""
+        """Discard yt-dlp's routine and debug messages."""
 
-    def warning(self, _message: str) -> None:
-        """Discard warning output from the update probe."""
+    def warning(self, message: str) -> None:
+        """Discard warnings from an optional lookup."""
 
-    def error(self, _message: str) -> None:
-        """Discard error output from the update probe."""
+    def error(self, message: str) -> None:
+        """Discard errors from an optional lookup."""
+
+
+class _DownloadLogger(_QuietYtDlpLogger):
+    """Show yt-dlp warnings once and leave download errors to the retry loop."""
+
+    def __init__(self) -> None:
+        self.last_error = ""
+        self._warnings: set[str] = set()
+        self._progress_width = 0
+
+    def warning(self, message: str) -> None:
+        """Print each distinct warning once per run."""
+        message = " ".join(message.split())
+        if message and message not in self._warnings:
+            self._warnings.add(message)
+            self.clear_progress()
+            print(f"  [WARN] {message}", flush=True)
+
+    def error(self, message: str) -> None:
+        """Keep error details for yt-dlp calls that return a failure status."""
+        self.last_error = message
+
+    def clear_progress(self) -> None:
+        """Clear the status line so the next log message starts on a clean line."""
+        if self._progress_width:
+            print(f"\r{' ' * self._progress_width}\r", end="", flush=True)
+            self._progress_width = 0
+
+    def progress(self, status: dict) -> None:
+        """Update a single status line on an interactive terminal."""
+        if status["status"] == "finished":
+            self.clear_progress()
+        if status["status"] != "downloading" or not sys.stdout.isatty():
+            return
+
+        downloaded = status.get("downloaded_bytes") or 0
+        total = status.get("total_bytes") or status.get("total_bytes_estimate")
+        amount = f"{min(100, downloaded / total * 100):5.1f}%" if total else f"{downloaded / 1024**2:.1f} MiB"
+        speed = status.get("speed")
+        eta = status.get("eta")
+        message = f"  [INFO] Transferring: {amount}"
+        if speed:
+            message += f"  {speed / 1024**2:.1f} MiB/s"
+        if eta is not None:
+            message += f"  ETA {eta}s"
+        message = message[:shutil.get_terminal_size().columns - 1]
+        print(f"\r{message:<{self._progress_width}}", end="", flush=True)
+        self._progress_width = len(message)
 
 
 def _available_yt_dlp_update() -> str | None:
     """Return the available yt-dlp version, if one is newer than the installed version."""
-    with yt_dlp.YoutubeDL({"logger": _UpdateCheckLogger(), "socket_timeout": 10}) as ydl:
+    with yt_dlp.YoutubeDL({"logger": _QuietYtDlpLogger(), "socket_timeout": 10}) as ydl:
         update_info = Updater(ydl).query_update()
     if update_info is None:
         return None
@@ -174,18 +227,67 @@ def _confirm_yt_dlp_update() -> bool:
     return False
 
 
+def _read_state_file(path: Path) -> bytes | None:
+    """Read a collection state file without accepting symlinks or special files."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"Collection state is not a regular file: {path.name}")
+    return path.read_bytes()
+
+
+def _archive_lines(content: bytes | None) -> list[str]:
+    """Read archive lines with their original line endings for selective removal."""
+    try:
+        return (content or b"").decode("utf-8").splitlines(keepends=True)
+    except UnicodeDecodeError as error:
+        raise ValueError(f"Cannot read yt-dlp archive {ARCHIVE_FILENAME}: {error}") from error
+
+
+def _archive_video_id(line: str) -> str | None:
+    """Return the ID of a YouTube archive row; leave all other rows opaque."""
+    if line.startswith("youtube "):
+        return line.splitlines()[0].removeprefix("youtube ")
+    return None
+
+
+def _archived_ids(lines: list[str]) -> set[str]:
+    """Read YouTube video IDs from parsed archive lines."""
+    return {video_id for line in lines if (video_id := _archive_video_id(line)) is not None}
+
+
 def _read_archived_ids(archive_path: Path) -> set[str]:
     """Read YouTube video IDs from yt-dlp's archive file."""
-    if not archive_path.exists():
-        return set()
-    try:
-        return {
-            line.removeprefix("youtube ")
-            for line in archive_path.read_text(encoding="utf-8").splitlines()
-            if line.startswith("youtube ")
-        }
-    except (OSError, UnicodeDecodeError) as error:
-        raise ValueError(f"Cannot read yt-dlp archive {archive_path.name}: {error}") from error
+    return _archived_ids(_archive_lines(_read_state_file(archive_path)))
+
+
+@contextmanager
+def _lock_collection(output_dir: Path, *, dry_run: bool) -> Iterator[None]:
+    """Keep cooperating archiver runs from changing the collection at the same time."""
+    if os.name == "posix":
+        import fcntl
+
+        # Lock the directory itself so a read-only check needs no extra file.
+        descriptor = os.open(output_dir, os.O_RDONLY)
+        try:
+            mode = fcntl.LOCK_SH if dry_run else fcntl.LOCK_EX
+            fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(descriptor)
+        return
+
+    # On Windows the same file must be used for every lock; it is not runtime scratch space.
+    lock_path = output_dir / ".collection.lock"
+    if lock_path.is_symlink() or (lock_path.exists() and not lock_path.is_file()):
+        raise ValueError(f"Collection lock is not a regular file: {lock_path.name}")
+    if dry_run and not lock_path.exists():
+        yield
+    else:
+        with locked_file(lock_path, "rb" if dry_run else "ab", block=False):
+            yield
 
 
 def _runtime_temp_dir(output_dir: Path) -> Path:
@@ -198,6 +300,8 @@ def _runtime_temp_dir(output_dir: Path) -> Path:
 def _remove_runtime_temp_dir(output_dir: Path) -> int:
     """Remove the target-local directory used for transient runtime files."""
     runtime_dir = output_dir / RUNTIME_TEMP_DIRECTORY
+    if os.path.lexists(_repair_marker(output_dir)):
+        return 0
     if not runtime_dir.exists():
         return 0
     if runtime_dir.is_dir():
@@ -265,92 +369,346 @@ def _validate_manifest_schema(manifest: dict) -> None:
 
 def _write_manifest(manifest_path: Path, manifest: dict) -> None:
     """Atomically replace the local playlist manifest."""
+    _replace_state_file(manifest_path, _manifest_bytes(manifest))
+
+
+def _manifest_bytes(manifest: dict) -> bytes:
+    """Serialize a validated manifest for publication."""
     _validate_manifest_schema(manifest)
-    temporary_path = _runtime_temp_dir(manifest_path.parent) / f"{manifest_path.name}.tmp"
-    data = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-    with open(temporary_path, "w", encoding="utf-8") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(temporary_path, manifest_path)
+    return (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def _load_manifest(manifest_path: Path, playlist_id: str) -> dict:
-    """Load and validate a manifest belonging to the requested playlist."""
+def _replace_state_file(path: Path, content: bytes) -> None:
+    """Write collection metadata atomically using target-local temporary storage."""
+    with tempfile.TemporaryDirectory(dir=_runtime_temp_dir(path.parent), prefix="state-") as directory:
+        temporary_path = Path(directory) / path.name
+        with temporary_path.open("wb") as file:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        if path.exists():
+            temporary_path.chmod(stat.S_IMODE(path.stat().st_mode))
+        os.replace(temporary_path, path)
+
+
+def _load_manifest(content: bytes) -> dict:
+    """Load and validate the on-disk manifest format."""
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValueError(f"Cannot read manifest {manifest_path.name}: {error}") from error
+        manifest = json.loads(content.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"Cannot read manifest {MANIFEST_FILENAME}: {error}") from error
 
     _validate_manifest_schema(manifest)
     if manifest.get("schema_version") != MANIFEST_SCHEMA_VERSION:
         raise ValueError("Unsupported manifest schema version")
+    return manifest
+
+
+def _require_matching_playlist(manifest: dict, playlist_id: str) -> None:
+    """Verify collection ownership before making any changes to it."""
     if manifest.get("playlist_id") != playlist_id:
         raise ValueError(
             "Output directory belongs to a different playlist "
             f"({manifest.get('playlist_id')!r}, requested {playlist_id!r})"
         )
-    if not isinstance(manifest.get("videos"), dict):
-        raise ValueError("Manifest has no valid videos mapping")
-    if not isinstance(manifest.get("number_width"), int) or manifest["number_width"] < 1:
-        raise ValueError("Manifest has no valid number width")
-    return manifest
-
-
-def _validate_manifest_files(manifest: dict, output_dir: Path) -> None:
-    """Ensure the manifest and managed media files have a one-to-one mapping."""
-    numbers: set[int] = set()
-    expected_filenames: set[str] = set()
-
-    for video_id, record in manifest["videos"].items():
-        if not isinstance(record, dict):
-            raise ValueError(f"Invalid manifest record for {video_id}")
-        number = record.get("local_number")
-        filename = record.get("filename")
-        if not isinstance(number, int) or number < 1 or not isinstance(filename, str):
-            raise ValueError(f"Invalid manifest record for {video_id}")
-        if number in numbers:
-            raise ValueError(f"Duplicate local number {number} in manifest")
-        if Path(filename).name != filename:
-            raise ValueError(f"Unsafe manifest filename for {video_id}")
-        parsed = _parse_media_filename(Path(filename))
-        if parsed != number:
-            raise ValueError(f"Manifest filename does not match local number for {video_id}")
-        if not (output_dir / filename).is_file():
-            raise ValueError(f"Manifest file is missing for {video_id}: {filename}")
-        numbers.add(number)
-        expected_filenames.add(filename)
-
-    actual_filenames: set[str] = set()
-    for path in _media_files(output_dir):
-        parsed = _parse_media_filename(path)
-        if parsed is None:
-            raise ValueError(f"Unmanaged media filename: {path.name}")
-        actual_filenames.add(path.name)
-
-    unexpected = actual_filenames - expected_filenames
-    if unexpected:
-        raise ValueError(f"Media file missing from manifest: {sorted(unexpected)[0]}")
-
-
-def _validate_collection_state(manifest: dict, output_dir: Path, archived_ids: set[str]) -> None:
-    """Ensure media, manifest records, and yt-dlp archive entries agree."""
-    _validate_manifest_files(manifest, output_dir)
-    manifest_ids = set(manifest["videos"])
-    missing_archive_ids = manifest_ids - archived_ids
-    if missing_archive_ids:
-        video_id = sorted(missing_archive_ids)[0]
-        raise ValueError(f"Manifest video is missing from yt-dlp archive: {video_id}")
-    missing_manifest_ids = archived_ids - manifest_ids
-    if missing_manifest_ids:
-        video_id = sorted(missing_manifest_ids)[0]
-        raise ValueError(f"yt-dlp archive video is missing from manifest: {video_id}")
 
 
 def _next_local_number(manifest: dict) -> int:
     """Return the next monotonically increasing local number."""
-    numbers = [record["local_number"] for record in manifest["videos"].values()]
-    return max(numbers, default=0) + 1
+    highest_present = max((record["local_number"] for record in manifest["videos"].values()), default=0)
+    return max(highest_present, manifest.get("last_removed_local_number", 0)) + 1
+
+
+@dataclass(frozen=True)
+class _CollectionConflict:
+    label: str
+    reason: str
+    video_id: str | None = None
+    remove_manifest: bool = False
+    remove_archive: bool = False
+    remove_file: str | None = None
+    file_identity: tuple[int, ...] = ()
+
+    def removals(self) -> list[str]:
+        """Describe exactly which parts of the collection would be removed."""
+        parts = []
+        if self.remove_manifest:
+            parts.append("manifest entry")
+        if self.remove_archive:
+            parts.append("download archive entry")
+        if self.remove_file:
+            parts.append(f"file {self.remove_file!r}")
+        return parts
+
+
+@dataclass
+class _Collection:
+    manifest_bytes: bytes | None
+    archive_bytes: bytes | None
+    manifest: dict | None
+    archived_ids: set[str]
+    conflicts: list[_CollectionConflict]
+
+
+class _RepairStopped(Exception):
+    """A collection check or repair stopped before downloads could start."""
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, ...]:
+    """Detect if a file selected for removal changed during confirmation."""
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _collection_conflicts(
+    manifest: dict,
+    archived_ids: set[str],
+    media: dict[str, os.stat_result],
+) -> list[_CollectionConflict]:
+    """Collect all mismatches without inferring any video-to-file mappings."""
+    conflicts = []
+    numbers: set[int] = set()
+    mapped_files: set[str] = set()
+    videos = manifest["videos"]
+    for video_id, record in videos.items():
+        number, filename = record["local_number"], record["filename"]
+        if number in numbers:
+            raise ValueError(f"Duplicate local number {number} in manifest")
+        if Path(filename).name != filename or Path(filename).suffix.lower() not in MEDIA_EXTENSIONS:
+            raise ValueError(f"Unsafe or unsupported manifest filename for {video_id!r}: {filename!r}")
+        if _parse_media_filename(Path(filename)) != number:
+            raise ValueError(f"Manifest filename does not match local number for {video_id!r}")
+        numbers.add(number)
+        mapped_files.add(filename)
+
+        title = record.get("title") or filename
+        label = f"{title!r} ({video_id!r})"
+        file_info = media.get(filename)
+        in_archive = video_id in archived_ids
+        if file_info and not stat.S_ISREG(file_info.st_mode):
+            conflicts.append(_CollectionConflict(label, f"Mapped path {filename!r} is not a regular file"))
+        elif file_info is None or not in_archive:
+            missing = []
+            if file_info is None:
+                missing.append(f"file {filename!r}")
+            if not in_archive:
+                missing.append("download archive entry")
+            conflicts.append(_CollectionConflict(
+                label,
+                f"Missing: {', '.join(missing)}",
+                video_id=video_id,
+                remove_manifest=True,
+                remove_archive=in_archive,
+                remove_file=filename if file_info else None,
+                file_identity=_file_identity(file_info) if file_info else (),
+            ))
+
+    for video_id in sorted(archived_ids - videos.keys()):
+        if not video_id or any(character.isspace() for character in video_id):
+            conflicts.append(_CollectionConflict(repr(video_id), "Invalid YouTube ID in the download archive"))
+            continue
+        conflicts.append(_CollectionConflict(
+            f"Video {video_id!r}", "No manifest entry or known file", video_id=video_id, remove_archive=True,
+        ))
+
+    for filename in sorted(media.keys() - mapped_files):
+        file_info = media[filename]
+        if stat.S_ISDIR(file_info.st_mode):
+            continue
+        number = _parse_media_filename(Path(filename))
+        if not stat.S_ISREG(file_info.st_mode) or not number:
+            conflicts.append(_CollectionConflict(repr(filename), "Unmanaged media path; move it out of the collection"))
+        else:
+            conflicts.append(_CollectionConflict(
+                repr(filename),
+                "No manifest mapping; video ID unknown",
+                remove_file=filename,
+                file_identity=_file_identity(file_info),
+            ))
+    return conflicts
+
+
+def _inspect_collection(output_dir: Path) -> _Collection:
+    """Read and check the collection before downloading or offering a repair."""
+    manifest_bytes = _read_state_file(output_dir / MANIFEST_FILENAME)
+    archive_bytes = _read_state_file(output_dir / ARCHIVE_FILENAME)
+    archived_ids = _archived_ids(_archive_lines(archive_bytes))
+    media = {
+        path.name: path.lstat() for path in output_dir.iterdir()
+        if path.suffix.lower() in MEDIA_EXTENSIONS
+    }
+    if manifest_bytes is None:
+        if archive_bytes is not None or any(
+            not stat.S_ISDIR(info.st_mode) for info in media.values()
+        ) or any(output_dir.glob("*.7z")):
+            raise ValueError("Existing collection has no manifest; cannot verify its playlist or file mappings")
+        return _Collection(None, None, None, set(), [])
+
+    manifest = _load_manifest(manifest_bytes)
+    conflicts = _collection_conflicts(manifest, archived_ids, media)
+    return _Collection(manifest_bytes, archive_bytes, manifest, archived_ids, conflicts)
+
+
+def _print_collection_conflicts(conflicts: list[_CollectionConflict]) -> list[_CollectionConflict]:
+    """Show the repairable entries in the same order used for confirmation."""
+    count = len(conflicts)
+    print(f"[WARN] Collection integrity check found {count} {'conflict' if count == 1 else 'conflicts'}")
+    repairable = []
+    for conflict in conflicts:
+        actions = conflict.removals()
+        if actions:
+            repairable.append(conflict)
+            print(f"  {len(repairable)}. {conflict.label} - {conflict.reason}; remove: {', '.join(actions)}")
+        else:
+            print(f"  [WARN] {conflict.label} - {conflict.reason}; cannot repair automatically")
+    return repairable
+
+
+def _choose_repairs(repairable: list[_CollectionConflict]) -> list[_CollectionConflict]:
+    """Collect the full selection without modifying the collection."""
+    try:
+        while True:
+            choice = input("  [a] Remove all listed items  [i] Decide one by one  [q] Cancel [q]: ").strip().lower()
+            if choice in {"q", ""}:
+                return []
+            if choice == "a":
+                count = len(repairable)
+                answer = input(f"  Remove all {count} listed {'item' if count == 1 else 'items'}? [y/N]: ").strip().lower()
+                return repairable if answer in {"y", "yes"} else []
+            if choice == "i":
+                break
+
+        selected = []
+        for index, conflict in enumerate(repairable, 1):
+            while True:
+                answer = input(f"  [{index}/{len(repairable)}] Remove {conflict.label}? [y/N/q]: ").strip().lower()
+                if answer == "q":
+                    return []
+                if answer in {"", "n", "no", "y", "yes"}:
+                    if answer in {"y", "yes"}:
+                        selected.append(conflict)
+                    break
+        return selected
+    except EOFError:
+        return []
+
+
+def _repair_marker(output_dir: Path) -> Path:
+    """Locate the marker kept until a repair commits or is rolled back."""
+    return output_dir / RUNTIME_TEMP_DIRECTORY / REPAIR_DIRECTORY / "pending"
+
+
+def _restore_interrupted_repair(output_dir: Path, marker: Path) -> None:
+    """Roll back an incomplete repair, preserving any unexpected live files."""
+    repair_dir = marker.parent
+    for path in (repair_dir.parent, repair_dir, repair_dir / "media"):
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError(f"Unsafe repair recovery path: {path}")
+    if not stat.S_ISREG(marker.lstat().st_mode):
+        raise ValueError(f"Unsafe repair recovery marker: {marker}")
+    stashed = sorted((repair_dir / "media").iterdir())
+    for path in stashed:
+        dest = output_dir / path.name
+        if not stat.S_ISREG(path.lstat().st_mode) or not _parse_media_filename(path):
+            raise ValueError(f"Unexpected file in repair recovery: {path.name!r}")
+        if os.path.lexists(dest) and (dest.is_symlink() or not path.samefile(dest)):
+            raise ValueError(f"Cannot restore repair without overwriting {path.name!r}; recovery files were kept")
+
+    restore = {}
+    for name in (ARCHIVE_FILENAME, MANIFEST_FILENAME):
+        original = _read_state_file(repair_dir / f"{name}.before")
+        if original is None:
+            continue
+        path = output_dir / name
+        current = _read_state_file(path)
+        if current == original:
+            continue
+        replacement = _read_state_file(repair_dir / f"{name}.after")
+        if replacement is None or current != replacement:
+            raise ValueError(f"{name} changed outside the repair; recovery files were kept")
+        restore[path] = original
+
+    for path in stashed:
+        dest = output_dir / path.name
+        # A previous rollback may have been interrupted between linking and unlinking.
+        try:
+            os.link(path, dest)
+        except FileExistsError as error:
+            if dest.is_symlink() or not path.samefile(dest):
+                raise ValueError(
+                    f"Cannot restore repair without overwriting {path.name!r}; recovery files were kept"
+                ) from error
+        path.unlink()
+    for path, content in restore.items():
+        _replace_state_file(path, content)
+
+    marker.unlink()
+    print("[OK] Rolled back an interrupted collection repair")
+
+
+def _apply_collection_repair(
+    output_dir: Path, original: _Collection, selection: list[_CollectionConflict],
+) -> _Collection:
+    """Remove confirmed items using a recoverable repair in the output directory."""
+    if original.manifest is None or _inspect_collection(output_dir) != original:
+        raise ValueError("The collection changed during confirmation; restart to review the current conflicts")
+
+    new_videos = original.manifest["videos"].copy()
+    new_manifest = {**original.manifest, "videos": new_videos}
+    removed_numbers = [
+        new_videos.pop(item.video_id)["local_number"] for item in selection if item.remove_manifest
+    ]
+    changes = {}
+    if removed_numbers:
+        new_manifest["last_removed_local_number"] = max(
+            new_manifest.get("last_removed_local_number", 0), *removed_numbers,
+        )
+        changes[MANIFEST_FILENAME] = (original.manifest_bytes, _manifest_bytes(new_manifest))
+
+    removed_archive_ids = {item.video_id for item in selection if item.remove_archive}
+    if removed_archive_ids:
+        # Confirmed repairs only drop selected rows; normal downloads remain yt-dlp's responsibility.
+        kept = "".join(
+            line for line in _archive_lines(original.archive_bytes) if _archive_video_id(line) not in removed_archive_ids
+        )
+        changes[ARCHIVE_FILENAME] = (original.archive_bytes, kept.encode("utf-8"))
+
+    marker = _repair_marker(output_dir)
+    repair_dir = marker.parent
+    stashed = repair_dir / "media"
+    stashed.mkdir(parents=True)
+    for name, (before, after) in changes.items():
+        (repair_dir / f"{name}.before").write_bytes(before)
+        (repair_dir / f"{name}.after").write_bytes(after)
+    # Cleanup must leave the backups alone from this point until validation succeeds.
+    marker.touch(exist_ok=False)
+
+    for item in selection:
+        if item.remove_file:
+            source = output_dir / item.remove_file
+            if _file_identity(source.lstat()) != item.file_identity:
+                raise ValueError(f"{item.remove_file!r} changed during repair; recovery files were kept")
+            os.replace(source, stashed / item.remove_file)
+    for name, (before, after) in changes.items():
+        path = output_dir / name
+        if _read_state_file(path) != before:
+            raise ValueError(f"{name} changed during repair; recovery files were kept")
+        _replace_state_file(path, after)
+
+    updated = _inspect_collection(output_dir)
+    selected = set(selection)
+    if (
+        updated.manifest != new_manifest
+        or updated.archived_ids != original.archived_ids - removed_archive_ids
+        or updated.conflicts != [item for item in original.conflicts if item not in selected]
+    ):
+        raise ValueError("Unexpected collection changes after repair; recovery files were kept")
+    marker.unlink()
+
+    count = len(selection)
+    print(f"[OK] Removed {count} {'item' if count == 1 else 'items'} from the collection")
+    for item in selection:
+        print(f"  - {item.label}: {', '.join(item.removals())}")
+    return updated
 
 
 def check_ffmpeg() -> bool:
@@ -378,7 +736,7 @@ def build_yt_dlp_opts(
 
     # Filename template: "001 - Title.ext"
     # playlist_index is set manually since we download videos individually.
-    outtmpl = str(output_dir / "%(playlist_index)s - %(title)s.%(ext)s")
+    outtmpl = "%(playlist_index)s - %(title)s.%(ext)s"
     runtime_dir = output_dir / RUNTIME_TEMP_DIRECTORY
 
     # --- Postprocessors (order matters!) ---
@@ -402,6 +760,7 @@ def build_yt_dlp_opts(
         # Prefer a native Opus stream. The fallback is converted directly once.
         source_format = "bestaudio[acodec=opus]/bestaudio/best"
 
+    logger = _DownloadLogger()
     opts = {
         # Prefer audio-only streams; Opus defaults to the best available stream if absent.
         "format": source_format,
@@ -413,7 +772,7 @@ def build_yt_dlp_opts(
 
         # Output
         "outtmpl": outtmpl,
-        "paths": {"temp": str(runtime_dir)},
+        "paths": {"home": str(output_dir), "temp": str(runtime_dir)},
         "restrictfilenames": False,
         "windowsfilenames": True,
 
@@ -435,13 +794,11 @@ def build_yt_dlp_opts(
         "no_overwrites": True,
         "continuedl": True,
 
-        # Progress
-        "progress_hooks": [progress_hook],
-        "postprocessor_hooks": [pp_hook],
-
-        # Output
-        "quiet": False,
-        "no_warnings": False,
+        # Use one progress line and route messages through the archiver.
+        "progress_hooks": [logger.progress],
+        "noprogress": True,
+        "logger": logger,
+        "color": "no_color",
         # yt-dlp warns when its installed version is more than 90 days old.
         "warn_when_outdated": True,
 
@@ -457,45 +814,6 @@ def build_yt_dlp_opts(
     }
 
     return opts
-
-
-def progress_hook(d: dict) -> None:
-    """Display download progress."""
-    if d["status"] == "downloading":
-        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-        downloaded = d.get("downloaded_bytes", 0)
-        speed = d.get("speed")
-        eta = d.get("eta")
-
-        if total > 0:
-            pct = downloaded / total * 100
-            bar_len = 30
-            filled = int(bar_len * downloaded / total)
-            bar = "█" * filled + "░" * (bar_len - filled)
-
-            speed_str = f"{speed / 1024 / 1024:.1f} MB/s" if speed else "? MB/s"
-            eta_str = f"{eta}s" if eta else "?"
-
-            print(f"\r  [{bar}] {pct:5.1f}%  {speed_str}  ETA {eta_str}  ", end="", flush=True)
-
-    elif d["status"] == "finished":
-        print("\r  [OK] Download complete - processing...                    ")
-
-
-def pp_hook(d: dict) -> None:
-    """Hook for postprocessor status.
-
-    Called after EVERY postprocessor. We only show the message after the
-    last step (EmbedThumbnail) to avoid printing "Done" 4 times.
-    """
-    if d["status"] == "finished":
-        pp_name = d.get("postprocessor", "")
-        # Only print after the last postprocessor (EmbedThumbnail)
-        if pp_name == "EmbedThumbnail":
-            filepath = d.get("info_dict", {}).get("filepath", "")
-            if filepath:
-                name = Path(filepath).name
-                print(f"  [OK] Done: {name}")
 
 
 def clean_url(url: str) -> str:
@@ -548,9 +866,9 @@ def _find_video_stream_url(info: dict) -> tuple[str | None, dict]:
         return None, {}
 
     # Pick highest resolution <= 1080p (no cover needs more than that)
-    candidates.sort(key=lambda f: f.get("height", 0))
+    candidates.sort(key=lambda f: f.get("height") or 0)
     chosen = next(
-        (f for f in reversed(candidates) if 0 < f.get("height", 0) <= 1080),
+        (f for f in reversed(candidates) if 0 < (f.get("height") or 0) <= 1080),
         candidates[0],  # Smallest as fallback
     )
 
@@ -673,66 +991,48 @@ def _apply_video_frame_cover(video_url: str, output_dir: Path, local_number: int
 
     If anything fails, the YouTube thumbnail is kept as fallback.
     """
-    # The manifest's stable local number identifies the media file without exposing the video ID.
-    audio_file = _find_media_file_by_number(output_dir, local_number)
-
-    if not audio_file:
-        return
-
-    # Ensure we have a full URL
-    if not video_url.startswith("http"):
-        video_url = f"https://www.youtube.com/watch?v={video_id}"
-
-    # Fetch video info (duration + stream URLs)
     try:
-        print("  [COVER] Fetching video info for HD cover...")
+        audio_file = _find_media_file_by_number(output_dir, local_number)
+        if not audio_file:
+            return
+
+        if not video_url.startswith("http"):
+            video_url = f"https://www.youtube.com/watch?v={video_id}"
+
         info_opts = {
             "quiet": True,
-            "no_warnings": True,
+            "logger": _QuietYtDlpLogger(),
             "remote_components": ["ejs:github"],
         }
         with yt_dlp.YoutubeDL(info_opts) as ydl:
             info = ydl.extract_info(video_url, download=False)
-    except Exception:
-        return
+        if not info:
+            return
 
-    if not info:
-        return
+        duration = info.get("duration") or 0
+        if duration <= 0:
+            return
 
-    duration = info.get("duration", 0)
-    if not duration or duration <= 0:
-        return
+        video_stream_url, http_headers = _find_video_stream_url(info)
+        if not video_stream_url:
+            return
 
-    video_stream_url, http_headers = _find_video_stream_url(info)
-    if not video_stream_url:
-        return
+        with tempfile.TemporaryDirectory(
+            dir=_runtime_temp_dir(output_dir), prefix="cover-", ignore_cleanup_errors=True,
+        ) as directory:
+            work_dir = Path(directory)
+            frame_path = work_dir / "frame.jpg"
+            if not _extract_video_frame(video_stream_url, duration // 2, frame_path, http_headers):
+                return
 
-    midpoint = duration // 2
-    frame_path = _runtime_temp_dir(output_dir) / f".tmp_cover_{video_id}.jpg"
-    temporary_audio_path: Path | None = None
-
-    try:
-        print(f"  [COVER] Extracting frame at {midpoint}s (middle of video)...")
-
-        if _extract_video_frame(video_stream_url, midpoint, frame_path, http_headers):
             size_kb = frame_path.stat().st_size // 1024
-            fd, temporary_audio_name = tempfile.mkstemp(
-                prefix=".tmp_cover_audio_",
-                suffix=audio_file.suffix,
-                dir=_runtime_temp_dir(output_dir),
-            )
-            os.close(fd)
-            temporary_audio_path = Path(temporary_audio_name)
+            temporary_audio_path = work_dir / audio_file.name
             shutil.copy2(audio_file, temporary_audio_path)
             if _replace_cover_art(temporary_audio_path, frame_path):
                 os.replace(temporary_audio_path, audio_file)
                 print(f"  [COVER] HD cover embedded ({size_kb} KB)")
     except Exception:
         return
-    finally:
-        frame_path.unlink(missing_ok=True)
-        if temporary_audio_path:
-            temporary_audio_path.unlink(missing_ok=True)
 
 
 # Titles that YouTube uses for deleted/private videos in playlist listings
@@ -761,7 +1061,8 @@ class DownloadResult:
     total: int = 0
     downloaded: int = 0
     skipped: int = 0
-    unavailable: list[tuple[str, str]] = field(default_factory=list)  # (title, url)
+    planned: int = 0
+    unavailable: list[tuple[str, str, str]] = field(default_factory=list)  # (title, url, reason if known)
     failed: list[tuple[str, str, str]] = field(default_factory=list)  # (title, url, error)
     playlist_title: str = "download"
 
@@ -790,18 +1091,23 @@ def download_single_video(
     video_opts = dict(opts)
     video_opts["outtmpl"] = opts["outtmpl"].replace("%(playlist_index)s", padded_index)
 
+    logger = video_opts.get("logger")
+    if not isinstance(logger, _DownloadLogger):
+        logger = None
     for attempt in range(1, max_retries + 1):
         try:
-            if attempt > 1:
-                wait = min(RETRY_WAIT_BASE * (2 ** (attempt - 2)), MAX_RETRY_WAIT)
-                print(f"  [WAIT] Retry {attempt}/{max_retries} in {wait}s...")
-                time.sleep(wait)
-
             # Fresh YoutubeDL instance per attempt (clean state)
-            with yt_dlp.YoutubeDL(video_opts) as ydl:
-                return_code = ydl.download([url])
+            if logger is not None:
+                logger.last_error = ""
+            try:
+                with yt_dlp.YoutubeDL(video_opts) as ydl:
+                    return_code = ydl.download([url])
+            finally:
+                if logger is not None:
+                    logger.clear_progress()
             if return_code:
-                raise RuntimeError(f"yt-dlp exited with status {return_code}")
+                detail = logger.last_error if logger is not None else ""
+                raise RuntimeError(detail or f"yt-dlp exited with status {return_code}")
 
             output_path = _find_media_file_by_number(output_dir, index) if output_dir and video_id else None
             if output_dir and video_id and output_path is None:
@@ -815,24 +1121,30 @@ def download_single_video(
             return True, "", output_path
 
         except Exception as error:
-            last_error = str(error)
+            last_error = _error_text(str(error)) or type(error).__name__
             if _is_unavailable_error(last_error):
                 return False, last_error, None
             if attempt < max_retries:
-                print(f"  [WARN] Attempt {attempt}/{max_retries} failed: {_short_error(last_error)}")
-                continue
+                wait = min(RETRY_WAIT_BASE * (2 ** (attempt - 1)), MAX_RETRY_WAIT)
+                print(
+                    f"  [WAIT] Attempt {attempt}/{max_retries} failed for {url}: "
+                    f"{_short_error(last_error)} (retry in {wait}s)",
+                    flush=True,
+                )
+                time.sleep(wait)
 
     # All attempts exhausted
     return False, last_error, None
 
 
+def _error_text(error: str) -> str:
+    """Keep all error details on one line without yt-dlp's redundant prefix."""
+    return " ".join(error.split()).removeprefix("ERROR:").strip()
+
+
 def _short_error(error: str) -> str:
-    """Truncate an error message to a single line."""
-    # First line only, max 120 characters
-    first_line = error.split("\n")[0].strip()
-    if len(first_line) > 120:
-        return first_line[:117] + "..."
-    return first_line
+    """Limit inline error previews; the summary prints the full detail."""
+    return error[:157] + "..." if len(error) > 160 else error
 
 
 def _sanitize_filename(name: str) -> str:
@@ -892,7 +1204,7 @@ def create_zip(output_dir: Path, zip_name: str | None = None, playlist_title: st
         timestamp = datetime.now().strftime("%Y-%m-%d_%H%M")
         safe_name = f"{_sanitize_filename(playlist_title)}_{timestamp}"
 
-    print(f"  [ZIP] {len(files)} files...")
+    print(f"[ZIP] Creating 7z archive ({len(files)} files)", flush=True)
 
     temporary_archive_path: Path | None = None
     try:
@@ -927,7 +1239,7 @@ def create_zip(output_dir: Path, zip_name: str | None = None, playlist_title: st
                 return None
 
         size_mb = zip_path.stat().st_size / (1024 * 1024)
-        print(f"  [ZIP] Done: {zip_path.name} ({size_mb:.1f} MB)")
+        print(f"[ZIP] Created: {zip_path.name} ({size_mb:.1f} MB)")
         return zip_path
     except Exception as error:
         print(f"  [FAIL] 7z archive error: {error}")
@@ -937,13 +1249,15 @@ def create_zip(output_dir: Path, zip_name: str | None = None, playlist_title: st
             temporary_archive_path.unlink(missing_ok=True)
 
 
-def _entry_url(entry: dict, video_id: str) -> str:
-    """Return a canonical video URL for a playlist entry."""
+def _entry_url(entry: dict, video_id: str) -> str | None:
+    """Return a video URL if the entry has enough information."""
     for field_name in ("webpage_url", "url"):
         value = entry.get(field_name)
         if isinstance(value, str) and value.startswith(("https://", "http://")):
             return value
-    return f"https://www.youtube.com/watch?v={video_id}"
+    if video_id:
+        return f"https://www.youtube.com/watch?v={video_id}"
+    return None
 
 
 def download_playlist(
@@ -958,50 +1272,56 @@ def download_playlist(
     dry_run: bool = False,
 ) -> int:
     """Download a playlist with stable local numbering and return a process status."""
-    original_url = url
     url = clean_url(url)
-    if url != original_url:
-        print(f"  [INFO] URL cleaned: {url}")
-
-    output_dir.mkdir(parents=True, exist_ok=True)
     archive_path = output_dir / ARCHIVE_FILENAME
-    if not dry_run:
-        removed_temporary_files = _cleanup_interrupted_files(output_dir)
-        _configure_runtime_temp_dir(output_dir)
-        if removed_temporary_files:
-            print(f"  [INFO] Removed {removed_temporary_files} interrupted temporary file(s)")
-    else:
-        _configure_runtime_temp_dir(output_dir, create_runtime_dir=False)
-
-    print("=" * 60)
-    print("YouTube Playlist Downloader")
-    print("=" * 60)
-    print(f"  Output:      {output_dir}")
-    print(f"  Format:      {FORMAT_PRESETS[fmt]['desc']}")
-    print(f"  Archive:     {archive_path}")
-    print(f"  URL:         {url}")
-    print(f"  Max retries: {retries} per video")
-    print(f"  Cover:       {'HD frame from video' if use_video_cover else 'YouTube thumbnail'}")
-    if dry_run:
-        print("  [INFO] Dry run - no files, archive, or manifest will be changed")
-    print()
-
     manifest_path = output_dir / MANIFEST_FILENAME
-    opts = build_yt_dlp_opts(output_dir, archive_path, fmt)
-    if cookies_from_browser:
-        opts["cookiesfrombrowser"] = (cookies_from_browser,)
-        print(f"  [INFO] Using cookies from {cookies_from_browser}")
-        print()
-
     result = DownloadResult()
     run_error = ""
-    exit_code = 0
+    repair_prompt_open = False
+    resources = ExitStack()
+    marker = _repair_marker(output_dir)
 
     try:
-        archived_ids = _read_archived_ids(archive_path)
-        if archive_path.exists():
-            print(f"  [INFO] {len(archived_ids)} videos in yt-dlp archive")
-        print("  [INFO] Analyzing playlist...")
+        print(f"[INFO] Checking collection: {output_dir}", flush=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            resources.enter_context(_lock_collection(output_dir, dry_run=dry_run))
+        except BlockingIOError as error:
+            raise ValueError("Another process is using this collection") from error
+        if not dry_run:
+            resources.callback(_remove_runtime_temp_dir, output_dir)
+        if os.path.lexists(marker):
+            if dry_run:
+                raise ValueError("An interrupted repair needs recovery; run without --dry-run to roll it back")
+            _restore_interrupted_repair(output_dir, marker)
+
+        collection = _inspect_collection(output_dir)
+        repairable = []
+        if collection.conflicts:
+            repairable = _print_collection_conflicts(collection.conflicts)
+            if dry_run:
+                raise _RepairStopped("Dry run: no collection files were changed")
+            if not repairable:
+                raise _RepairStopped("The collection needs manual attention before downloads can start")
+            if not sys.stdin.isatty():
+                raise _RepairStopped("Repair requires an interactive terminal; no collection files were changed")
+        else:
+            print("[OK] Collection integrity check passed")
+
+        if not dry_run and _cleanup_interrupted_files(output_dir):
+            print("  [INFO] Cleared temporary files from an earlier run")
+        _configure_runtime_temp_dir(output_dir, create_runtime_dir=not dry_run)
+
+        print(f"[INFO] Analyzing playlist: {url}", flush=True)
+        print(f"  Format: {FORMAT_PRESETS[fmt]['desc']} | Attempts per video: {retries}")
+        if dry_run:
+            print("  [INFO] Dry run - previewing downloads without changing collection files")
+
+        opts = build_yt_dlp_opts(output_dir, archive_path, fmt)
+        if cookies_from_browser:
+            opts["cookiesfrombrowser"] = (cookies_from_browser,)
+            print(f"  [INFO] Using cookies from {cookies_from_browser}")
+
         info_opts = dict(opts)
         info_opts.pop("download_archive", None)
         info_opts["noplaylist"] = False
@@ -1015,25 +1335,22 @@ def download_playlist(
             info = ydl.extract_info(url, download=False)
 
         if info is None:
-            raise ValueError(f"Could not load playlist: {url}")
+            detail = _error_text(opts["logger"].last_error)
+            raise ValueError(detail or f"Could not load playlist: {url}")
 
         playlist_title = str(info.get("title") or "Unknown Playlist")
-        entries = list(info.get("entries", [])) or [info]
+        entries = list(info["entries"] or ()) if "entries" in info else [info]
         result.total = len(entries)
         result.playlist_title = playlist_title
         playlist_id = str(info.get("id") or "")
         if not playlist_id:
             raise ValueError("Playlist has no stable ID; refusing to use this output directory")
-        print(f"  Playlist: {playlist_title}")
-        print(f"  Total videos: {result.total}")
         print()
-        print("-" * 60)
+        print(f"[INFO] Playlist: {playlist_title} ({result.total} entries)")
 
-        if not manifest_path.exists():
-            if archive_path.exists() or _media_files(output_dir) or any(output_dir.glob("*.7z")):
-                raise ValueError(
-                    "Existing collection has no manifest; refusing to guess local video-to-number mappings"
-                )
+        manifest = collection.manifest
+        archived_ids = collection.archived_ids
+        if manifest is None:
             manifest = {
                 "schema_version": MANIFEST_SCHEMA_VERSION,
                 "playlist_id": playlist_id,
@@ -1042,38 +1359,52 @@ def download_playlist(
             }
             if not dry_run:
                 _write_manifest(manifest_path, manifest)
-                print(f"  [INFO] Created manifest: {manifest_path.name}")
         else:
-            manifest = _load_manifest(manifest_path, playlist_id)
+            _require_matching_playlist(manifest, playlist_id)
+            if repairable:
+                repair_prompt_open = True
+                selection = _choose_repairs(repairable)
+                repair_prompt_open = False
+                if not selection:
+                    raise _RepairStopped("Repair cancelled; no collection files were changed")
+                collection = _apply_collection_repair(output_dir, collection, selection)
+                if collection.conflicts:
+                    count = len(collection.conflicts)
+                    remaining = "conflict remains" if count == 1 else "conflicts remain"
+                    raise _RepairStopped(f"{count} collection {remaining}; downloads did not start")
+                manifest = collection.manifest
+                archived_ids = collection.archived_ids
+                print("[OK] Collection integrity check passed after repair")
 
-        _validate_collection_state(manifest, output_dir, archived_ids)
         dry_run_next_number = _next_local_number(manifest)
         seen_ids: set[str] = set()
         for i, entry in enumerate(entries, 1):
+            position = f"[{i}/{result.total}]"
             if entry is None:
-                result.unavailable.append(("[Deleted video]", url))
-                print(f"  [GONE] [{i}/{result.total}] [Deleted video]")
+                result.unavailable.append(("[Deleted video]", url, ""))
+                print(f"[GONE] {position} [Deleted video]")
                 continue
 
             video_id = str(entry.get("id") or "")
             video_title = str(entry.get("title") or video_id or "Unknown video")
-            video_url = _entry_url(entry, video_id)
+            video_url = _entry_url(entry, video_id) or url
             if video_title.casefold().strip() in UNAVAILABLE_TITLES:
-                result.unavailable.append((video_title, video_url))
-                print(f"  [GONE] [{i}/{result.total}] {video_title}")
+                result.unavailable.append((video_title, video_url, ""))
+                print(f"[GONE] {position} {video_title}")
                 continue
             if not video_id:
-                result.failed.append((video_title, video_url, "Playlist entry has no video ID"))
-                print(f"  [FAIL] [{i}/{result.total}] {video_title} - no video ID")
+                error = "Playlist entry has no video ID"
+                result.failed.append((video_title, video_url, error))
+                print(f"[FAIL] {position} {video_title} ({video_url}): {error}")
                 continue
             if video_id in seen_ids:
                 result.skipped += 1
-                print(f"  [WARN] [{i}/{result.total}] {video_title} - duplicate playlist entry")
+                print(f"[SKIP] {position} {video_title} - duplicate playlist entry")
                 continue
             seen_ids.add(video_id)
             if video_id in manifest["videos"]:
                 result.skipped += 1
-                print(f"  [SKIP] [{i}/{result.total}] {video_title} - already in local collection")
+                print(f"[SKIP] {position} {video_title} - already in local collection")
                 continue
             if video_id in archived_ids:
                 raise ValueError(f"yt-dlp archive video is missing from manifest: {video_id}")
@@ -1082,13 +1413,14 @@ def download_playlist(
             number_width = max(manifest["number_width"], len(str(local_number)))
             if dry_run:
                 print(
-                    f"  [INFO] [{i}/{result.total}] would download as local "
-                    f"#{str(local_number).zfill(number_width)}: {video_title}"
+                    f"[INFO] {position} Would download: {video_title} "
+                    f"(local #{str(local_number).zfill(number_width)})"
                 )
                 dry_run_next_number += 1
+                result.planned += 1
                 continue
 
-            print(f"\n  [{i}/{result.total}] {video_title}")
+            print(f"[INFO] {position} Downloading: {video_title}", flush=True)
             success, error, output_path = download_single_video(
                 url=video_url,
                 opts=opts,
@@ -1101,102 +1433,99 @@ def download_playlist(
             )
             if not success:
                 if _is_unavailable_error(error):
-                    result.unavailable.append((video_title, video_url))
-                    print(f"  [GONE] [{i}/{result.total}] {video_title}")
+                    result.unavailable.append((video_title, video_url, error))
+                    print(f"[GONE] {position} {video_title} - {_short_error(error)}")
                     continue
                 result.failed.append((video_title, video_url, error))
-                print(f"  [FAIL] FAILED after {retries} attempts: {video_title}")
+                print(
+                    f"[FAIL] {position} {video_title} ({video_url}) after {retries} attempts: "
+                    f"{_short_error(error)}"
+                )
                 continue
 
-            if video_id not in _read_archived_ids(archive_path) or output_path is None:
-                message = "Download completed without archive entry or output file"
-                result.failed.append((video_title, video_url, message))
-                raise ValueError(f"{message}: {video_title}")
-            manifest["number_width"] = number_width
-            manifest["videos"][video_id] = {
-                "local_number": local_number,
-                "filename": output_path.name,
-                "original_playlist_index": i,
-                "last_seen_playlist_index": i,
-                "title": video_title,
-                "status": "present",
-                "downloaded_at": datetime.now().astimezone().isoformat(),
-            }
-            _write_manifest(manifest_path, manifest)
+            try:
+                if video_id not in _read_archived_ids(archive_path) or output_path is None:
+                    raise ValueError("Download completed without archive entry or output file")
+                manifest["number_width"] = number_width
+                manifest["videos"][video_id] = {
+                    "local_number": local_number,
+                    "filename": output_path.name,
+                    "original_playlist_index": i,
+                    "last_seen_playlist_index": i,
+                    "title": video_title,
+                    "status": "present",
+                    "downloaded_at": datetime.now().astimezone().isoformat(),
+                }
+                _write_manifest(manifest_path, manifest)
+            except (OSError, ValueError) as error:
+                result.failed.append((video_title, video_url, _error_text(str(error)) or type(error).__name__))
+                raise
             archived_ids.add(video_id)
             result.downloaded += 1
+            print(f"[OK] {position} Saved: {output_path.name}")
 
+        if create_archive and not dry_run:
+            existing_zips = sorted(path for path in output_dir.glob("*.7z") if not path.name.startswith(".tmp_"))
+            if result.downloaded > 0 or (not existing_zips and archive_path.is_file()):
+                if create_zip(output_dir, zip_name=zip_name, playlist_title=result.playlist_title) is None:
+                    run_error = "7z archive creation failed"
+            elif existing_zips:
+                print(f"[ZIP] Skipped: {existing_zips[0].name} already exists and there are no new downloads")
+            else:
+                print("[ZIP] Skipped: no completed downloads")
+
+    except _RepairStopped as error:
+        print(f"[STOP] {error}")
+        return 1
     except KeyboardInterrupt:
-        print("\n\n[STOP] Cancelled. Already downloaded files are kept.")
-        print("    Next run will resume where it left off.")
-        _print_summary(result)
-        return 130
-    except ValueError as error:
-        run_error = str(error)
-        exit_code = 1
-        print(f"\n  [FAIL] Collection validation failed: {run_error}")
-    except Exception as error:
-        run_error = _short_error(str(error)) or type(error).__name__
-        exit_code = 1
-        print(f"\n  [FAIL] Playlist processing failed for {url}: {run_error}")
-
-    if not run_error and create_archive:
-        existing_zips = [path for path in output_dir.glob("*.7z") if not path.name.startswith(".tmp_")]
-        if result.downloaded > 0 or (not existing_zips and archive_path.is_file()):
-            print()
-            if create_zip(output_dir, zip_name=zip_name, playlist_title=result.playlist_title) is None:
-                run_error = "7z archive creation failed"
-                exit_code = 1
-        elif existing_zips:
-            print(f"\n  [ZIP] Archive already exists: {existing_zips[0].name} (no new downloads)")
+        if repair_prompt_open:
+            print("\n[STOP] Repair cancelled; no collection files were changed")
+        elif os.path.lexists(marker):
+            print("\n[STOP] Repair interrupted. The next normal run will roll it back.")
         else:
-            print("\n  [ZIP] Skipped: no completed downloads created an yt-dlp archive entry")
+            print("\n[STOP] Run interrupted. Completed downloads are kept.")
+            _print_summary(result, dry_run=dry_run)
+        return 130
+    except Exception as error:
+        run_error = _error_text(str(error)) or type(error).__name__
+    finally:
+        try:
+            resources.close()
+        except OSError as error:
+            print(f"[WARN] Could not clean up collection runtime files: {error}")
 
-    _print_summary(result)
     if run_error:
         print(f"[FAIL] Run incomplete: {run_error}")
-    return 1 if result.failed or exit_code else 0
+    _print_summary(result, dry_run=dry_run)
+    return 1 if result.failed or run_error else 0
 
 
-def _print_summary(result: DownloadResult) -> None:
-    """Print the summary at the end."""
-    print()
-    print("=" * 60)
-    print("SUMMARY")
-    print("=" * 60)
-    print(f"  Total:       {result.total}")
-    print(f"  Downloaded:  {result.downloaded}")
-    print(f"  Skipped:     {result.skipped} (already downloaded)")
-    print(f"  Unavailable: {len(result.unavailable)} (deleted/private on YouTube)")
-    print(f"  Failed:      {len(result.failed)}")
+def _print_summary(result: DownloadResult, *, dry_run: bool) -> None:
+    """Print the outcome counts and the details of entries needing attention."""
+    print(f"\n[INFO] {'DRY-RUN SUMMARY' if dry_run else 'SUMMARY'}")
+    print(f"  Total:          {result.total}")
+    print(f"  Downloaded:     {result.downloaded}")
+    if dry_run:
+        print(f"  Would download: {result.planned}")
+    print(f"  Skipped:        {result.skipped}")
+    print(f"  Unavailable:    {len(result.unavailable)}")
+    print(f"  Failed:         {len(result.failed)}")
+    processed = result.downloaded + result.planned + result.skipped + len(result.unavailable) + len(result.failed)
+    if processed < result.total:
+        print(f"  Not processed:  {result.total - processed}")
 
     if result.unavailable:
-        print()
-        print("-" * 60)
-        print("UNAVAILABLE VIDEOS (deleted/private on YouTube):")
-        print("-" * 60)
-        for i, (title, video_url) in enumerate(result.unavailable, 1):
-            print(f"  {i}. {title}  ({video_url})")
+        print("\nUNAVAILABLE VIDEOS:")
+        for title, video_url, reason in result.unavailable:
+            print(f"  - {title} ({video_url})")
+            if reason:
+                print(f"    Reason: {reason}")
 
     if result.failed:
-        print()
-        print("-" * 60)
-        print("FAILED VIDEOS:")
-        print("-" * 60)
-        for i, (title, video_url, error) in enumerate(result.failed, 1):
-            print(f"\n  {i}. {title}")
-            print(f"     URL:   {video_url}")
-            print(f"     Error: {_short_error(error)}")
-        print()
-        print("-" * 60)
-        print("  Tip: Run the script again - already downloaded files will be skipped.")
-        print("       Or use --retries 20 for even more aggressive retries.")
-
-    if not result.failed and not result.unavailable:
-        print()
-        print("All done!")
-
-    print("=" * 60)
+        print("\nFAILED VIDEOS:")
+        for title, video_url, error in result.failed:
+            print(f"  - {title} ({video_url})")
+            print(f"    Error: {error}")
 
 
 def main() -> None:
@@ -1307,23 +1636,19 @@ Formats (quality ↓):
     do_zip = not args.no_zip and not args.dry_run
 
     output_dir = args.output.resolve()
-    try:
-        exit_code = download_playlist(
-            url=args.url,
-            output_dir=output_dir,
-            fmt=fmt,
-            retries=args.retries,
-            cookies_from_browser=args.cookies_from_browser,
-            use_video_cover=not args.no_video_cover,
-            zip_name=args.zip_name,
-            create_archive=do_zip,
-            dry_run=args.dry_run,
-        )
-        if exit_code:
-            raise SystemExit(exit_code)
-    finally:
-        if not args.dry_run:
-            _remove_runtime_temp_dir(output_dir)
+    exit_code = download_playlist(
+        url=args.url,
+        output_dir=output_dir,
+        fmt=fmt,
+        retries=args.retries,
+        cookies_from_browser=args.cookies_from_browser,
+        use_video_cover=not args.no_video_cover,
+        zip_name=args.zip_name,
+        create_archive=do_zip,
+        dry_run=args.dry_run,
+    )
+    if exit_code:
+        raise SystemExit(exit_code)
 
 
 if __name__ == "__main__":
